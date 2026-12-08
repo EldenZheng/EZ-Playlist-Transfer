@@ -6,7 +6,7 @@ from pathlib import Path
 
 from matcher import Candidate, Song, youtube_url
 
-KINDS = ("song", "album", "artist")
+KINDS = ("song", "album", "artist", "podcast", "episode")
 
 # pending   not searched yet
 # matched   has a chosen YouTube Music counterpart
@@ -20,7 +20,7 @@ NEEDS_REVIEW = ("review", "unmatched")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
-    kind       TEXT NOT NULL,              -- song, album, artist
+    kind       TEXT NOT NULL,              -- one of KINDS
     spotify_id TEXT NOT NULL,
     position   INTEGER,                    -- higher = saved more recently; NULL = only in playlists
     title      TEXT NOT NULL,
@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS playlists (
     target_id   TEXT,
     blocked     INTEGER NOT NULL DEFAULT 0, -- Spotify does not let apps read it
     left_out    INTEGER NOT NULL DEFAULT 0, -- podcast episodes and removed songs
-    note        TEXT NOT NULL DEFAULT ''
+    note        TEXT NOT NULL DEFAULT '',
+    cover       TEXT NOT NULL DEFAULT ''    -- file name in playlist-covers
 );
 CREATE TABLE IF NOT EXISTS playlist_songs (
     playlist_id TEXT NOT NULL,
@@ -67,11 +68,11 @@ _PLAYLIST_ORDER = """(
     WHERE ps.spotify_id = items.spotify_id AND items.kind = 'song'
 )"""
 
-_SCOPES = {
-    "all": "",
-    "library": "AND position IS NOT NULL",
-    "playlists": "AND spotify_id IN (SELECT spotify_id FROM playlist_songs)",
-    "only_playlists": "AND position IS NULL",
+# Which songs belong to which part of a run. The history playlist is made by this tool, see history.py.
+_SONG_PARTS = {
+    "songs": "position IS NOT NULL",
+    "playlists": "spotify_id IN (SELECT spotify_id FROM playlist_songs WHERE playlist_id NOT LIKE 'history:%')",
+    "history": "spotify_id IN (SELECT spotify_id FROM playlist_songs WHERE playlist_id LIKE 'history:%')",
 }
 
 
@@ -97,9 +98,9 @@ class Item:
 
     @property
     def url(self) -> str:
-        if self.id.startswith("spotify:local:"):
+        if ":" in self.id:  # local files, and history entries without an id
             return ""
-        return f"https://open.spotify.com/{'track' if self.kind == 'song' else self.kind}/{self.id}"
+        return f"https://open.spotify.com/{ {'song': 'track', 'podcast': 'show'}.get(self.kind, self.kind) }/{self.id}"
 
     @property
     def target_url(self) -> str:
@@ -123,6 +124,8 @@ class Playlist:
         self.blocked = bool(row["blocked"])
         self.left_out: int = row["left_out"]
         self.note: str = row["note"]
+        self.part = "history" if self.id.startswith("history:") else "playlists"
+        self.copied = False  # blocked, but the user has a playlist of their own with the same name
         self.total = len(songs)
         self.added = sum(added for *_, added in songs)
         self.pending = sum(status == "pending" for _, _, status, _ in songs)
@@ -141,7 +144,7 @@ class Playlist:
 
     @property
     def url(self) -> str:
-        return f"https://open.spotify.com/playlist/{self.id}"
+        return f"https://open.spotify.com/playlist/{self.id}" if self.part == "playlists" else ""
 
     @property
     def target_url(self) -> str:
@@ -155,6 +158,8 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
+        if "cover" not in [row["name"] for row in self.db.execute("PRAGMA table_info(playlists)")]:
+            self.db.execute("ALTER TABLE playlists ADD COLUMN cover TEXT NOT NULL DEFAULT ''")  # older version
 
     def close(self) -> None:
         self.db.close()
@@ -237,7 +242,7 @@ class Store:
 
     def keep_playlists(self, ids: set[str]) -> None:
         """Forget playlists deleted on Spotify, unless they were already copied."""
-        gone = [(i,) for i in self.snapshots() if i not in ids]
+        gone = [(i,) for i in self.snapshots() if i not in ids and not i.startswith("history:")]
         with self.db:
             self.db.executemany("DELETE FROM playlists WHERE spotify_id = ? AND target_id IS NULL", gone)
             self.db.execute("DELETE FROM playlist_songs WHERE playlist_id NOT IN (SELECT spotify_id FROM playlists)")
@@ -245,16 +250,22 @@ class Store:
 
     # --- progress ---
 
-    def items(self, kind: str, *statuses: str, scope: str = "all", limit: int | None = None) -> list[Item]:
+    def items(
+        self, kind: str, *statuses: str, parts: set[str] | None = None, limit: int | None = None
+    ) -> list[Item]:
         """Oldest first, so the newest ends up on top in YouTube Music too.
 
-        scope: "library" = saved on Spotify itself, "playlists" = songs in playlists, "all" = both.
+        parts: only songs that belong to these parts of a run, see _SONG_PARTS. None = everything.
         """
         statuses = statuses or STATUSES
-        order = "playlist_order" if scope == "playlists" else "position IS NULL, position, playlist_order"
+        where, order = "", "position IS NULL, position, playlist_order"
+        if kind == "song" and parts is not None:
+            where = f"AND ({' OR '.join(sql for part, sql in _SONG_PARTS.items() if part in parts) or '0'})"
+            if "songs" not in parts:
+                order = "playlist_order"
         rows = self.db.execute(
             f"""SELECT *, {_PLAYLIST_ORDER} AS playlist_order FROM items
-                WHERE kind = ? AND status IN ({','.join('?' * len(statuses))}) {_SCOPES[scope]}
+                WHERE kind = ? AND status IN ({','.join('?' * len(statuses))}) {where}
                 ORDER BY {order} LIMIT ?""",
             (kind, *statuses, -1 if limit is None else limit),
         )
@@ -281,9 +292,11 @@ class Store:
                     (json.dumps([c.to_dict() for c in candidates], ensure_ascii=False), *key),
                 )
 
-    def counts(self, kind: str, scope: str = "all") -> dict[str, int]:
+    def counts(self, kind: str, in_library: bool = True) -> dict[str, int]:
+        """With in_library=False, songs that are only in playlists."""
         rows = self.db.execute(
-            f"SELECT status, COUNT(*) FROM items WHERE kind = ? {_SCOPES[scope]} GROUP BY status", (kind,)
+            "SELECT status, COUNT(*) FROM items WHERE kind = ? AND (position IS NOT NULL) = ? GROUP BY status",
+            (kind, in_library),
         )
         found = {row[0]: row[1] for row in rows}
         return {status: found.get(status, 0) for status in STATUSES}
@@ -310,7 +323,28 @@ class Store:
         ):
             songs[row[0]].append(tuple(row)[1:])
         rows = self.db.execute("SELECT * FROM playlists ORDER BY position").fetchall()
-        return [Playlist(row, songs[row["spotify_id"]]) for row in rows]
+        playlists = [Playlist(row, songs[row["spotify_id"]]) for row in rows]
+        own = {p.name.casefold() for p in playlists if not p.blocked}
+        for p in playlists:
+            p.copied = p.blocked and p.name.casefold() in own
+        return playlists
+
+    def covers(self) -> dict[str, str]:
+        return {row[0]: row[1] for row in self.db.execute("SELECT spotify_id, cover FROM playlists WHERE cover <> ''")}
+
+    def set_cover(self, playlist_id: str, file_name: str) -> None:
+        with self.db:
+            self.db.execute("UPDATE playlists SET cover = ? WHERE spotify_id = ?", (file_name, playlist_id))
+
+    # --- audiobooks, which can only be listed ---
+
+    def set_audiobooks(self, books: list[dict]) -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('audiobooks', ?)", (json.dumps(books),))
+
+    def audiobooks(self) -> list[dict]:
+        row = self.db.execute("SELECT value FROM meta WHERE key = 'audiobooks'").fetchone()
+        return json.loads(row[0]) if row else []
 
     def playlist_names(self) -> dict[str, list[str]]:
         """Playlists each song is in."""

@@ -4,22 +4,28 @@ import logging
 import re
 import secrets
 import shlex
+import time
 import webbrowser
 
 import requests
 import spotipy
 import ytmusicapi
 from spotipy.cache_handler import CacheFileHandler
-from spotipy.exceptions import SpotifyException, SpotifyOauthError
-from spotipy.oauth2 import SpotifyPKCE
+from spotipy.exceptions import SpotifyOauthError, SpotifyStateError
+from spotipy.oauth2 import SpotifyPKCE, start_local_http_server
 from ytmusicapi import YTMusic
 from ytmusicapi.exceptions import YTMusicError
 
+import common
 import config
-from common import StopRun
+from common import StopRun, how, say
+from spotify_reader import check_access
 from youtube_music import YouTubeMusic
 
 logging.getLogger("spotipy").setLevel(logging.CRITICAL)  # errors are reported by this tool instead
+
+LOGIN_TIMEOUT = 300  # seconds to approve access in the browser
+DASHBOARD = "https://developer.spotify.com/dashboard"
 
 SPOTIFY_STEPS = f"""
 SPOTIFY  (your account needs Premium: Spotify requires it for personal API apps)
@@ -49,9 +55,28 @@ YOUTUBE MUSIC  (Google sign-in is currently broken in ytmusicapi, so this copies
 # --- Spotify ------------------------------------------------------------------------
 
 
+class _Login(SpotifyPKCE):
+    def _get_auth_response_local_server(self, redirect_port: int) -> str:
+        """Like spotipy's own, which waits forever if the browser window is closed."""
+        with start_local_http_server(redirect_port) as server:
+            server.state, server.timeout = None, 1
+            self._open_auth_url()
+            deadline = time.monotonic() + LOGIN_TIMEOUT
+            while not server.auth_code and not server.error:
+                common.output.check()
+                if time.monotonic() > deadline:
+                    raise SpotifyOauthError("access was not approved in the browser in time")
+                server.handle_request()
+        if server.error:
+            raise server.error
+        if server.state != self.state:
+            raise SpotifyStateError(self.state, server.state)
+        return server.auth_code
+
+
 def _spotify_client(client_id: str) -> spotipy.Spotify:
     config.SECRETS.mkdir(exist_ok=True)
-    manager = SpotifyPKCE(
+    manager = _Login(
         client_id=client_id,
         redirect_uri=config.REDIRECT_URI,
         scope=config.SPOTIFY_SCOPE,
@@ -63,40 +88,57 @@ def _spotify_client(client_id: str) -> spotipy.Spotify:
     return spotipy.Spotify(auth_manager=manager, requests_session=requests.Session(), requests_timeout=30)
 
 
-def setup_spotify() -> None:
-    print(SPOTIFY_STEPS)
-    input("Press Enter to open the dashboard... ")
-    webbrowser.open("https://developer.spotify.com/dashboard")
-    while not re.fullmatch(r"[0-9a-f]{32}", client_id := input("Client ID: ").strip()):
-        print("  That is not a Client ID. It is 32 characters, 0-9 and a-f.")
+def is_client_id(text: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{32}", text))
 
-    config.SPOTIFY_TOKEN.unlink(missing_ok=True)
-    print("Approve access in the browser window that opens...")
+
+def saved_client_id() -> str:
+    return json.loads(config.SPOTIFY_APP.read_text(encoding="utf-8"))["client_id"] if config.SPOTIFY_APP.exists() else ""
+
+
+def connect_spotify(client_id: str) -> spotipy.Spotify:
+    """Log in through the browser. An earlier login stays as it is until this one works."""
+    sp = _spotify_client(client_id)
     try:
-        sp = _spotify_client(client_id)
-        total = sp.current_user_saved_tracks(limit=1)["total"]
+        sp.auth_manager.get_access_token(check_cache=False)
+    except requests.RequestException as e:
+        raise StopRun(f"Could not reach Spotify: {e}") from e
     except OSError as e:
         raise StopRun(f"Could not finish the Spotify login: {e}\nIs another program using port 8888?") from e
     except SpotifyOauthError as e:
         raise StopRun(f"Spotify login failed: {e}\nCheck the Client ID and the redirect URI.") from e
-    except SpotifyException as e:
-        raise StopRun(f"Spotify refused access ({e.http_status}): {e.msg}\nDoes the app owner have Premium?") from e
     config.SPOTIFY_APP.write_text(json.dumps({"client_id": client_id}), encoding="utf-8")
-    print(f"Spotify connected: {total} liked songs.")
+    return sp
 
 
-def spotify() -> spotipy.Spotify:
+def setup_spotify() -> None:
+    print(SPOTIFY_STEPS)
+    input("Press Enter to open the dashboard... ")
+    webbrowser.open(DASHBOARD)
+    while not is_client_id(client_id := input("Client ID: ").strip()):
+        print("  That is not a Client ID. It is 32 characters, 0-9 and a-f.")
+    print("Approve access in the browser window that opens...")
+    sp = connect_spotify(client_id)
+    print(f"Spotify connected, Premium is active: {check_access(sp)} liked songs.")
+
+
+def spotify(ask: bool = True) -> spotipy.Spotify:
+    """ask=False raises StopRun instead of opening the browser when a new approval is needed."""
     if not config.SPOTIFY_APP.exists() or not config.SPOTIFY_TOKEN.exists():
-        raise StopRun("Spotify is not set up. Run: python migrate.py setup")
-    sp = _spotify_client(json.loads(config.SPOTIFY_APP.read_text(encoding="utf-8"))["client_id"])
+        raise StopRun(f"Spotify is not set up. Use: {how('setup')}")
+    sp = _spotify_client(saved_client_id())
     manager = sp.auth_manager
     token = manager.cache_handler.get_cached_token() or {}
     if not set(config.SPOTIFY_SCOPE.split()) <= set((token.get("scope") or "").split()):
-        print("Spotify needs your approval for more read access. Approve it in the browser window that opens...")
+        if not ask:
+            raise StopRun(f"Spotify needs your approval again. Use: {how('setup spotify')}")
+        say("Spotify needs your approval for more read access. Approve it in the browser window that opens...")
     try:
         manager.get_access_token()  # opens the browser by itself if the saved approval is not enough
     except SpotifyOauthError as e:
-        raise StopRun(f"Spotify login expired: {e}\nRun: python migrate.py setup spotify") from e
+        raise StopRun(f"Spotify login expired: {e}\nUse: {how('setup spotify')}") from e
+    except requests.RequestException as e:
+        raise StopRun(f"Could not reach Spotify: {e}") from e
     return sp
 
 
@@ -171,6 +213,18 @@ def _clear_clipboard() -> None:
     root.destroy()
 
 
+def connect_youtube(copied: str) -> str:
+    """Check and save the login in a copied browser request. Returns the account name."""
+    try:
+        headers = parse_headers(copied)
+        name = YouTubeMusic(YTMusic(headers)).account_name()
+    except (ValueError, YTMusicError) as e:
+        raise StopRun(str(e)) from e
+    config.SECRETS.mkdir(exist_ok=True)
+    config.YTM_HEADERS.write_text(json.dumps(headers, indent=2), encoding="utf-8")
+    return name
+
+
 def setup_youtube() -> None:
     print(YOUTUBE_STEPS)
     input("Press Enter to open YouTube Music... ")
@@ -178,13 +232,10 @@ def setup_youtube() -> None:
     while True:
         input("Copied the request? Press Enter... ")
         try:
-            headers = parse_headers(_take_clipboard())
-            name = YouTubeMusic(YTMusic(headers)).account_name()
+            name = connect_youtube(_take_clipboard())
             break
-        except (ValueError, YTMusicError, StopRun) as e:
+        except StopRun as e:
             print(f"  {e}\n  Try again, or press Ctrl+C to stop.")
-    config.SECRETS.mkdir(exist_ok=True)
-    config.YTM_HEADERS.write_text(json.dumps(headers, indent=2), encoding="utf-8")
     _clear_clipboard()
     print(f"YouTube Music connected as {name}. Clipboard cleared.")
     print("Close that browser tab, but do not log out: logging out cancels this login.")
@@ -197,5 +248,5 @@ def youtube(optional: bool = False) -> YouTubeMusic:
     elif optional:
         api = YTMusic()
     else:
-        raise StopRun("YouTube Music is not set up. Run: python migrate.py setup")
+        raise StopRun(f"YouTube Music is not set up. Use: {how('setup')}")
     return YouTubeMusic(api, config.SEARCH_DELAY, config.WRITE_DELAY)

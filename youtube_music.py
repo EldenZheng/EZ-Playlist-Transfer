@@ -7,14 +7,23 @@ import time
 import requests
 from ytmusicapi.exceptions import YTMusicGatedError, YTMusicServerError
 
-from common import StopRun, wait
+from common import StopRun, how, wait
 from config import MAX_ALTERNATIVES
-from matcher import Candidate, Song, best_first, core_title, rank
+from matcher import AUTO_ARTIST, Candidate, Song, artist_score, best_first, core_title, rank
 
 MAX_ATTEMPTS = 6
 MAX_WAIT = 300  # seconds
 
-_FILTERS = {"song": "songs", "video": "videos", "album": "albums", "artist": "artists"}
+_FILTERS = {
+    "song": "songs",
+    "video": "videos",
+    "album": "albums",
+    "artist": "artists",
+    "podcast": "podcasts",
+    "episode": "episodes",
+}
+_MAX_LOOKUPS = 5
+_SAVED_EPISODES = "SE"  # YouTube Music's built-in "Episodes for Later" playlist
 _GATED = "YouTube asked for a confirmation in the app, so it may be limiting your account for now. Try again tomorrow."
 
 
@@ -35,6 +44,13 @@ def to_candidate(entry: dict, kind: str = "song") -> Candidate | None:
     if kind == "artist":
         channel = (entry.get("browseId") or "").removeprefix("MPLA")  # the library adds this prefix
         return Candidate(title=entry.get("artist") or "", id=channel, kind="artist") if channel else None
+    if kind == "podcast":
+        browse_id = entry.get("browseId") or ""
+        if not browse_id.startswith("MPSP"):  # for example the automatic "New Episodes" list
+            return None
+        return Candidate(
+            title=entry.get("title") or "", id=browse_id, kind="podcast", playlist_id=browse_id.removeprefix("MPSP")
+        )
     if kind == "album":
         year = str(entry.get("year") or "")
         return Candidate(
@@ -48,6 +64,11 @@ def to_candidate(entry: dict, kind: str = "song") -> Candidate | None:
         )
     if not entry.get("videoId") or entry.get("isAvailable") is False:
         return None
+    if kind == "episode":
+        podcast = (entry.get("podcast") or {}).get("name")
+        return Candidate(
+            title=entry.get("title") or "", artists=[podcast] if podcast else [], id=entry["videoId"], kind="episode"
+        )
     return Candidate(
         title=entry.get("title") or "",
         artists=_names(entry),
@@ -84,7 +105,7 @@ class YouTubeMusic:
                 if code in (401, 403):
                     raise StopRun(
                         f"YouTube Music refused access: {message}\n"
-                        "The saved login probably expired. Run: python migrate.py setup youtube"
+                        f"The saved login probably expired. Use: {how('setup youtube')}"
                     ) from e
                 if code != 429 and code < 500:
                     raise Refused(message) from e
@@ -112,9 +133,9 @@ class YouTubeMusic:
         try:
             return self._call(0, self.api.get_account_info)["accountName"]
         except (KeyError, IndexError, TypeError) as e:  # logged-out replies have no account block
-            raise StopRun("The YouTube Music login is not valid. Run: python migrate.py setup youtube") from e
+            raise StopRun(f"The YouTube Music login is not valid. Use: {how('setup youtube')}") from e
 
-    def _songs_in(self, function, *args) -> list[Candidate]:
+    def _songs_in(self, function, *args, kind: str = "song") -> list[Candidate]:
         try:
             entries = self._call(0, function, *args, limit=None)["tracks"]
         except KeyError as e:
@@ -122,14 +143,20 @@ class YouTubeMusic:
                 raise
             entries = []  # ytmusicapi fails this way on an empty playlist
         # Songs that became unavailable still count as present.
-        return [c for e in entries if (c := to_candidate({**e, "isAvailable": True}))]
+        return [c for e in entries if (c := to_candidate({**e, "isAvailable": True}, kind))]
 
     def existing(self, kind: str) -> list[Candidate]:
-        """Liked songs, saved albums or subscribed artists."""
+        """Liked songs, subscribed artists, and saved albums, podcasts or episodes."""
         try:
             if kind == "song":
                 return self._songs_in(self.api.get_liked_songs)
-            function = self.api.get_library_albums if kind == "album" else self.api.get_library_subscriptions
+            if kind == "episode":
+                return self._songs_in(self.api.get_saved_episodes, kind="episode")
+            function = {
+                "album": self.api.get_library_albums,
+                "artist": self.api.get_library_subscriptions,
+                "podcast": self.api.get_library_podcasts,
+            }[kind]
             return [c for e in self._call(0, function, limit=None) if (c := to_candidate(e, kind))]
         except (KeyError, IndexError, TypeError) as e:
             raise StopRun(
@@ -138,7 +165,7 @@ class YouTubeMusic:
             ) from e
 
     def add(self, kind: str, target_id: str) -> None:
-        """Like a song, save an album or subscribe to an artist."""
+        """Like a song, subscribe to an artist, or save an album, podcast or episode."""
         if kind == "song":
             self._write(self.api.rate_song, target_id, "LIKE")
         elif kind == "album":
@@ -146,6 +173,10 @@ class YouTubeMusic:
             if not playlist_id:
                 raise Refused("YouTube Music does not offer to save this album")
             self._write(self.api.rate_playlist, playlist_id, "LIKE")
+        elif kind == "podcast":
+            self._write(self.api.rate_playlist, target_id.removeprefix("MPSP"), "LIKE")
+        elif kind == "episode":
+            self.add_to_playlist(_SAVED_EPISODES, [target_id])
         else:
             self._write(self.api.subscribe_artist, target_id)
 
@@ -173,14 +204,18 @@ class YouTubeMusic:
     # --- searching ---
 
     def search(self, query: str, kind: str = "song") -> list[Candidate]:
-        """kind: song, video, album or artist."""
+        """kind: song, video, album, artist, podcast or episode."""
         results = self._call(self.search_delay, self.api.search, query, filter=_FILTERS[kind], limit=20)
         target = "song" if kind == "video" else kind
         return [c for r in results if (c := to_candidate(r, target))]
 
     def find(self, kind: str, wanted: Song, limit: int = MAX_ALTERNATIVES) -> list[Candidate]:
         """Best matches first. Widens the search only while there is no confident match."""
-        return {"song": self._find_song, "album": self._find_album, "artist": self._find_artist}[kind](wanted, limit)
+        if kind == "song":
+            return self._find_song(wanted, limit)
+        if kind == "album":
+            return self._find_album(wanted, limit)
+        return self._find_named(kind, wanted, limit)
 
     def _find_song(self, song: Song, limit: int) -> list[Candidate]:
         artist = song.artists[0] if song.artists else ""
@@ -222,10 +257,22 @@ class YouTubeMusic:
                 break
         return ranked
 
-    def _find_artist(self, artist: Song, limit: int) -> list[Candidate]:
-        ranked = rank(artist, self.search(artist.title, "artist"), limit)
+    def _find_named(self, kind: str, wanted: Song, limit: int) -> list[Candidate]:
+        """Artists, podcasts and episodes: accepted only if a single result has the name."""
+        query = " ".join([wanted.title, *wanted.artists]) if kind == "episode" else wanted.title
+        ranked = rank(wanted, self.search(query, kind), limit)
         namesakes = [c for c in ranked if c.auto]
-        if len(namesakes) > 1:
-            for c in namesakes:
-                c.problems.append(f"{len(namesakes)} artists have this name")
+        if len(namesakes) < 2:
+            return ranked
+        if kind == "podcast":
+            # Anyone can make a copy of a popular show, so find out who made each one.
+            for c in namesakes[:_MAX_LOOKUPS]:
+                details = self._call(self.search_delay, self.api.get_podcast, c.id, limit=1)
+                author = (details.get("author") or {}).get("name")
+                c.artists = [author] if author else []
+            same_maker = [c for c in namesakes if artist_score(wanted.artists, c.artists) >= AUTO_ARTIST]
+            if len(same_maker) == 1:
+                return [same_maker[0], *(c for c in ranked if c is not same_maker[0])]
+        for c in namesakes:
+            c.problems.append(f"{len(namesakes)} {kind}s have this name")
         return ranked

@@ -1,4 +1,4 @@
-"""Score YouTube Music results against a Spotify song, album or artist.
+"""Score YouTube Music results against something saved on Spotify.
 
 A result is accepted automatically only if it clears every gate in its judge function.
 Anything doubtful goes to a person, because a wrong like is worse than a question.
@@ -21,7 +21,10 @@ REVIEW_SCORE = 60  # below this the best result is probably a different song
 
 @dataclass
 class Song:
-    """A song, album or artist. `title` is the name; fields that do not apply stay empty."""
+    """A song, or an album, artist, podcast or episode. `title` is the name; unused fields stay empty.
+
+    For an episode, `artists` holds the name of its podcast.
+    """
 
     title: str
     artists: list[str] = field(default_factory=list)
@@ -34,11 +37,11 @@ class Song:
 
 @dataclass
 class Candidate(Song):
-    id: str = ""  # video id, album browse id or artist channel id
+    id: str = ""  # video id, artist channel id, or browse id of an album or podcast
     kind: str = "song"
     is_song: bool = True  # False for music videos and user uploads
     artist_ids: list[str | None] = field(default_factory=list)
-    playlist_id: str = ""  # albums: second id, which search results do not always have
+    playlist_id: str = ""  # albums and podcasts: second id, which search results do not always have
     score: float = 0.0
     problems: list[str] = field(default_factory=list)
 
@@ -55,7 +58,7 @@ class Candidate(Song):
 
 
 def youtube_url(kind: str, target_id: str) -> str:
-    path = {"song": "watch?v=", "album": "browse/", "artist": "channel/"}[kind]
+    path = {"album": "browse/", "podcast": "browse/", "artist": "channel/"}.get(kind, "watch?v=")
     return f"https://music.youtube.com/{path}{target_id}"
 
 
@@ -345,12 +348,35 @@ def _judge_album(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
     return score, problems
 
 
-def _judge_artist(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
+def _judge_name(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
+    """Artists and podcasts: search results show nothing but the name."""
     score = _ratio(_name(source.title), _name(candidate.title))
     return score, [] if score >= 95 else ["name differs"]
 
 
-_JUDGES = {"song": _judge_song, "album": _judge_album, "artist": _judge_artist}
+def _judge_episode(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
+    a, b = words(source.title), words(candidate.title)
+    title = max(_ratio(a, b), 0.8 * fuzz.partial_ratio(a, b))  # often longer on YouTube: worth a look, not certain
+    podcast = artist_score(source.artists, candidate.artists)
+    score = 0.6 * title + 0.4 * podcast
+    problems = []
+    if title < AUTO_TITLE:
+        problems.append("title differs")
+    if podcast < AUTO_ARTIST:
+        problems.append("podcast differs")
+    if set(re.findall(r"\d+", source.title)) != set(re.findall(r"\d+", candidate.title)):
+        problems.append("numbers in title differ")
+        score -= 8
+    return score, problems
+
+
+_JUDGES = {
+    "song": _judge_song,
+    "album": _judge_album,
+    "artist": _judge_name,
+    "podcast": _judge_name,
+    "episode": _judge_episode,
+}
 
 
 def rank(source: Song, candidates: list[Candidate], limit: int) -> list[Candidate]:

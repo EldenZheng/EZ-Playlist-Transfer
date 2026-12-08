@@ -1,6 +1,8 @@
 # Credentials and personal data: never commit
 secrets/
 data/
+spotify-history/
+playlist-covers/
 browser.json
 oauth.json
 headers_auth.json

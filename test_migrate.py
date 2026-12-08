@@ -1,17 +1,29 @@
 import csv
+import gc
 import json
+import re
+import sqlite3
 import sys
+import threading
+import time
+import tkinter as tk
+import zipfile
 
 import pytest
 import requests
-from spotipy.exceptions import SpotifyException
+from spotipy.exceptions import SpotifyException, SpotifyOauthError
 from ytmusicapi.exceptions import YTMusicServerError
 
+import app
 import auth
 import common
 import config
+import covers
+import history
 import migrate
 import reports
+import review_gui
+import runner
 import spotify_reader
 import transfer
 from common import StopRun
@@ -26,8 +38,9 @@ def isolated(monkeypatch, tmp_path):
     sleeps = []
     monkeypatch.setattr(common.time, "sleep", sleeps.append)
     monkeypatch.setattr(config, "DATA", tmp_path)
-    for name in ("DB", "REPORT_CSV", "UNMATCHED_CSV", "ALTERNATIVES_CSV", "PLAYLISTS_CSV"):
-        monkeypatch.setattr(config, name, tmp_path / getattr(config, name).name)
+    for name in dir(config):
+        if name.endswith("_CSV") or name in ("DB", "COVERS", "HISTORY"):
+            monkeypatch.setattr(config, name, tmp_path / getattr(config, name).name)
     return sleeps
 
 
@@ -145,8 +158,9 @@ def track(i, **extra):
 class FakeSpotify:
     """playlists: {id: (snapshot, entries)}, where entries=None means it cannot be read."""
 
-    def __init__(self, songs=(), albums=(), artists=(), playlists=None, errors=()):
+    def __init__(self, songs=(), albums=(), artists=(), playlists=None, errors=(), shows=(), episodes=(), books=()):
         self.songs, self.albums, self.artists = list(songs), list(albums), list(artists)
+        self.shows, self.episodes, self.books = list(shows), list(episodes), books
         self.playlists, self.errors, self.calls = playlists or {}, list(errors), []
 
     def _page(self, name, everything, limit, offset, wrap):
@@ -160,7 +174,7 @@ class FakeSpotify:
             "next": "url" if more else None,
         }
 
-    def current_user_saved_tracks(self, limit, offset):
+    def current_user_saved_tracks(self, limit, offset=0):
         return self._page("songs", self.songs, limit, offset, lambda i: {"track": track(i)})
 
     def current_user_saved_albums(self, limit, offset):
@@ -171,6 +185,25 @@ class FakeSpotify:
             }}  # fmt: skip
 
         return self._page("albums", self.albums, limit, offset, wrap)
+
+    def current_user_saved_shows(self, limit, offset):
+        return self._page("shows", self.shows, limit, offset, lambda i: {"show": {"id": i, "name": f"Show {i}"}})
+
+    def current_user_saved_episodes(self, limit, offset):
+        def wrap(i):
+            return {"episode": {"id": i, "name": f"Episode {i}", "duration_ms": 1000, "show": {"name": "Show x"}}}
+
+        return self._page("episodes", self.episodes, limit, offset, wrap)
+
+    def _get(self, url, limit, offset):
+        assert url == "me/audiobooks"
+        if self.books is None:
+            raise SpotifyException(404, -1, "Not available in your country")
+
+        def wrap(i):
+            return {"id": i, "name": f"Book {i}", "authors": [{"name": "Writer"}], "external_urls": {"spotify": f"url/{i}"}}
+
+        return self._page("books", list(self.books), limit, offset, wrap)
 
     def current_user_followed_artists(self, limit, after):
         start = self.artists.index(after) + 1 if after else 0
@@ -311,6 +344,7 @@ class FakeYT:
     def __init__(self, liked=(), absent=(), errors=()):
         self.liked, self.absent, self.errors = list(liked), set(absent), list(errors)
         self.albums, self.artists, self.playlists = [], [], {}
+        self.podcasts = []
         self.bad_videos, self.album_tracks, self.searches = set(), 10, 0
 
     def _maybe_fail(self):
@@ -335,6 +369,10 @@ class FakeYT:
             }]  # fmt: skip
         if filter == "artists":
             return [{"artist": f"Artist {name}", "browseId": f"UC{name}"}]
+        if filter == "podcasts":
+            return [{"title": f"Show {name}", "browseId": f"MPSPPL{name}"}]
+        if filter == "episodes":
+            return [{"title": f"Episode {name}", "videoId": f"e{name}", "podcast": {"name": "Show x"}}]
         return [song(f"v{name}", name)]
 
     def get_album(self, browse_id):
@@ -349,6 +387,13 @@ class FakeYT:
     def get_library_subscriptions(self, limit):
         return [{"artist": a, "browseId": f"MPLA{a}"} for a in self.artists]
 
+    def get_library_podcasts(self, limit):
+        automatic = {"title": "New Episodes", "browseId": "VLRDPN", "podcastId": "RDPN"}
+        return [automatic, *({"title": p, "browseId": f"MPSP{p}", "podcastId": p} for p in self.podcasts)]
+
+    def get_saved_episodes(self, limit):
+        return {"tracks": [song(v, v[1:]) for v in self.playlists.get("SE", [])]}
+
     def rate_song(self, video_id, rating):
         self._maybe_fail()
         assert rating == "LIKE"
@@ -358,7 +403,7 @@ class FakeYT:
     def rate_playlist(self, playlist_id, rating):
         self._maybe_fail()
         assert rating == "LIKE"
-        self.albums.append(playlist_id)
+        (self.albums if playlist_id.startswith("OL") else self.podcasts).append(playlist_id)
         return {}
 
     def subscribe_artist(self, channel_id):
@@ -380,7 +425,7 @@ class FakeYT:
         self._maybe_fail()
         if self.bad_videos & set(video_ids):
             raise server_error(400)
-        self.playlists[playlist_id] += video_ids
+        self.playlists.setdefault(playlist_id, []).extend(video_ids)
         return {"status": "STATUS_SUCCEEDED"}
 
 
@@ -584,10 +629,10 @@ def playlists(store, *lists, liked=(), **fake):
 def test_playlists_keep_order_and_do_not_like_songs(store):
     sp, api, ytm = playlists(store, ["c", "a", "b"], ["b", "d"], liked=["a"])
     add(store, ytm)
-    assert transfer.build_playlists(store, ytm) == 5
+    assert transfer.build_playlists(store, ytm, {"playlists"}) == 5
     assert api.playlists == {"PL0": ["vc", "va", "vb"], "PL1": ["vb", "vd"]}
     assert api.liked == ["va"]
-    assert transfer.build_playlists(store, ytm) == 0
+    assert transfer.build_playlists(store, ytm, {"playlists"}) == 0
 
 
 def test_liking_a_song_first_found_for_a_playlist(store):
@@ -602,17 +647,17 @@ def test_liking_a_song_first_found_for_a_playlist(store):
 def test_playlist_waits_until_all_songs_were_searched(store):
     sp, api, ytm = playlists(store, ["a", "b"])
     set_status(store, "b", "pending")
-    assert transfer.build_playlists(store, ytm) == 0
+    assert transfer.build_playlists(store, ytm, {"playlists"}) == 0
     assert api.playlists == {}
 
 
 def test_new_playlist_songs_are_added_later(store):
     sp, api, ytm = playlists(store, ["a"])
-    transfer.build_playlists(store, ytm)
+    transfer.build_playlists(store, ytm, {"playlists"})
     sp.playlists["p0"] = ("2", ["b", "a"])
     spotify_reader.sync_playlists(sp, store)
     match(store, ytm)
-    assert transfer.build_playlists(store, ytm) == 1
+    assert transfer.build_playlists(store, ytm, {"playlists"}) == 1
     assert api.playlists == {"PL0": ["va", "vb"]}
 
 
@@ -621,15 +666,15 @@ def test_playlist_interrupted_after_adding_does_not_repeat_songs(store, monkeypa
     with monkeypatch.context() as m:
         m.setattr(store, "mark_in_playlist", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
         with pytest.raises(KeyboardInterrupt):
-            transfer.build_playlists(store, ytm)
-    assert transfer.build_playlists(store, ytm) == 0
+            transfer.build_playlists(store, ytm, {"playlists"})
+    assert transfer.build_playlists(store, ytm, {"playlists"}) == 0
     assert api.playlists == {"PL0": ["va", "vb"]}
 
 
 def test_one_bad_song_does_not_lose_the_batch(store):
     sp, api, ytm = playlists(store, ["a", "b", "c"])
     api.bad_videos = {"vb"}
-    assert transfer.build_playlists(store, ytm) == 2
+    assert transfer.build_playlists(store, ytm, {"playlists"}) == 2
     assert api.playlists == {"PL0": ["va", "vc"]}
     assert store.playlists()[0].note == "1 song refused by YouTube"
 
@@ -637,9 +682,183 @@ def test_one_bad_song_does_not_lose_the_batch(store):
 def test_deleted_playlist_does_not_stop_the_others(store):
     sp, api, ytm = playlists(store, ["a"], ["b"])
     store.set_playlist(store.playlists()[0], "gone")
-    transfer.build_playlists(store, ytm)
+    transfer.build_playlists(store, ytm, {"playlists"})
     assert api.playlists == {"PL0": ["vb"]}
     assert "deleted" in store.playlists()[0].note
+
+
+# --- podcasts, episodes and audiobooks -------------------------------------------------------------
+
+
+def test_podcasts_and_episodes_are_saved(store):
+    sp = FakeSpotify(shows=["b", "a"], episodes=["2", "1"])
+    spotify_reader.sync_podcasts(sp, store)
+    spotify_reader.sync_episodes(sp, store)
+    api = FakeYT()
+    api.podcasts = ["PLb"]
+    ytm = YouTubeMusic(api)
+    for kind in ("podcast", "episode"):
+        match(store, ytm, kind)
+        add(store, ytm, kind)
+    assert statuses(store, "podcast") == {"a": "added", "b": "exists"}
+    assert api.podcasts == ["PLb", "PLa"]
+    assert api.playlists == {"SE": ["e1", "e2"]}
+    match(store, ytm, "episode")
+    transfer.check(store, ytm, requeue=True)
+    assert set(statuses(store, "episode").values()) == {"added"}
+
+
+@pytest.mark.parametrize("publisher, status", [("Real Maker", "matched"), ("Unknown Media", "review"), (None, "review")])
+def test_podcast_copies_are_told_apart_by_their_maker(store, publisher, status):
+    show = {"id": "s", "title": "Show s", "artists": [publisher] if publisher else []}
+    store.save_library("podcast", [show], 1, complete=True)
+    api = FakeYT()
+    api.search = lambda *a, **k: [{"title": "Show s", "browseId": f"MPSP{i}"} for i in ("fan", "real")]
+    api.get_podcast = lambda i, limit: {"author": {"name": "Real Maker" if i == "MPSPreal" else "Some Fan"}}
+    match(store, YouTubeMusic(api), "podcast")
+    item = store.items("podcast")[0]
+    assert item.status == status
+    assert item.target_id == ("MPSPreal" if status == "matched" else None)
+    assert {c.artists[0] for c in item.candidates} == {"Real Maker", "Some Fan"}
+
+
+@pytest.mark.parametrize(
+    "title, podcast, problem",
+    [
+        ("Sleep Better #12", "Huberman Lab", None),
+        ("Sleep Better #13", "Huberman Lab", "numbers in title differ"),
+        ("Sleep Better #12", "Reaction Show", "podcast differs"),
+        ("Focus Better #12", "Huberman Lab", "title differs"),
+    ],
+)
+def test_episode_matching(title, podcast, problem):
+    c = judge(Song("Sleep Better #12", ["Huberman Lab"]), Candidate(title, [podcast], id="x", kind="episode"))
+    assert c.problems == ([problem] if problem else [])
+
+
+def test_audiobooks_and_blocked_playlists_are_listed(store):
+    sp = FakeSpotify(books=["1"], playlists={"theirs": ("1", None)})
+    spotify_reader.sync_audiobooks(sp, store)
+    spotify_reader.sync_playlists(sp, store)
+    reports.export(store)
+    rows = list(csv.DictReader(open(config.NOT_MOVED_CSV, encoding="utf-8-sig")))
+    assert [(r["type"], r["name"]) for r in rows] == [("playlist", "List theirs"), ("audiobook", "Book 1")]
+    spotify_reader.sync_audiobooks(FakeSpotify(books=None), store)  # a country without audiobooks
+    assert store.audiobooks() == []
+
+
+# --- listening history -----------------------------------------------------------------------------
+
+
+def extended(title, seconds=200, when="2024-05-01T10:00:00Z", **extra):
+    return {
+        "ts": when, "ms_played": seconds * 1000, "master_metadata_track_name": title,
+        "master_metadata_album_artist_name": f"Artist {title[5:]}", "master_metadata_album_album_name": "B",
+        "spotify_track_uri": f"spotify:track:{title[5:]}", "reason_end": "trackdone", "incognito_mode": False, **extra,
+    }  # fmt: skip
+
+
+def put_history(records, name="Spotify Extended Streaming History/Streaming_History_Audio_2024_0.json"):
+    config.HISTORY.mkdir(exist_ok=True)
+    with zipfile.ZipFile(config.HISTORY / "my_spotify_data.zip", "a") as z:
+        z.writestr(name, json.dumps(records))
+
+
+def test_history_counts_real_plays_only():
+    put_history(
+        [
+            extended("Song a"),
+            extended("Song a", when="2020-01-02T10:00:00Z"),
+            extended("Song a", 90, reason_end="fwdbtn"),
+            extended("Song a", 5),  # skipped at once
+            extended("Song b"),
+            extended("Song b", incognito_mode=True),
+            extended("Song b", master_metadata_track_name=None, episode_name="Podcast"),
+        ]
+    )
+    put_history([{"endTime": "2024-05-01 10:00", "artistName": "Artist b", "trackName": "Song b", "msPlayed": 200000}] * 9,
+                "Spotify Account Data/StreamingHistory_music_0.json")  # fmt: skip
+    a, b = history.read_history(config.HISTORY)
+    assert (a.title, a.plays, a.length, a.first[:4], a.last[:4]) == ("Song a", 3, 200, "2020", "2024")
+    assert (b.title, b.plays) == ("Song b", 1)  # the past-year file would count the same plays again
+
+
+def test_history_from_account_data_learns_song_length():
+    plays = [{"endTime": "2024-05-01 10:00", "artistName": "A", "trackName": "T", "msPlayed": ms} for ms in (90000, 200100, 200300, 250000)]
+    put_history(plays, "Spotify Account Data/StreamingHistory0.json")
+    assert history.read_history(config.HISTORY)[0].length == 200
+
+
+def test_history_becomes_a_playlist_and_csv(store):
+    put_history([extended("Song b"), extended("Song a"), extended("Song a")])
+    history.sync_history(None, store)
+    spotify_reader.sync_playlists(FakeSpotify(playlists={"p": ("1", ["c"])}), store)  # must not remove it
+    api = FakeYT()
+    ytm = YouTubeMusic(api)
+    match(store, ytm, parts={"history"})
+    assert statuses(store) == {"a": "matched", "b": "matched", "c": "pending"}
+    transfer.build_playlists(store, ytm, {"history"})
+    assert api.playlists == {"PL0": ["va", "vb"]} and api.liked == []
+    rows = list(csv.DictReader(open(config.HISTORY_CSV, encoding="utf-8-sig")))
+    assert [(r["title"], r["plays"]) for r in rows] == [("Song a", "2"), ("Song b", "1")]
+
+
+def test_missing_or_broken_history_is_not_fatal(store, capsys):
+    assert history.sync_history(None, store) == 0
+    assert "account/privacy" in capsys.readouterr().out
+    (config.HISTORY / "broken.zip").write_bytes(b"not a zip")
+    assert history.sync_history(None, store) == 0
+    assert "Could not read" in capsys.readouterr().out
+
+
+# --- covers -------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def images(monkeypatch):
+    calls = []
+
+    class Reply:
+        content, headers = b"picture", {"Content-Type": "image/jpeg"}
+
+        def raise_for_status(self):
+            if calls[-1] == "bad":
+                raise requests.HTTPError("404")
+
+    monkeypatch.setattr(covers.requests, "get", lambda url, timeout: calls.append(url) or Reply())
+    return calls
+
+
+def with_cover(store, playlist_id, name, url="ok"):
+    store.save_playlist({"id": playlist_id, "position": 0, "name": name, "description": "", "snapshot": ""}, [])
+    return {"id": playlist_id, "name": name, "images": [{"url": url}, {"url": "small"}]}
+
+
+def test_covers_are_saved_once_under_the_playlist_name(store, images):
+    lists = [with_cover(store, "1", "Rock/Pop?"), with_cover(store, "2", "rock_pop_"), with_cover(store, "3", "CON")]
+    lists += [with_cover(store, "4", "Broken", "bad"), {"id": "5", "name": "None", "images": None}]
+    covers.save_covers(store, lists)
+    assert sorted(p.name for p in config.COVERS.iterdir()) == ["Rock_Pop_.jpg", "_CON.jpg", "rock_pop_ (2).jpg"]
+    images.clear()
+    covers.save_covers(store, lists)
+    assert images == ["bad"]  # only the failed one again
+
+
+def test_refreshed_cover_keeps_its_name(store, images):
+    lists = [with_cover(store, "1", "Rock")]
+    covers.save_covers(store, lists)
+    covers.save_covers(store, lists, full=True)
+    assert [p.name for p in config.COVERS.iterdir()] == ["Rock.jpg"]
+
+
+def test_database_of_the_previous_version_still_opens(tmp_path):
+    db = sqlite3.connect(tmp_path / "old.db")
+    db.execute("CREATE TABLE playlists (spotify_id TEXT PRIMARY KEY, position INTEGER, name TEXT, note TEXT)")
+    db.commit()
+    db.close()
+    store = Store(tmp_path / "old.db")
+    assert store.covers() == {}
+    store.close()
 
 
 # --- the whole command ----------------------------------------------------------------------------
@@ -647,7 +866,7 @@ def test_deleted_playlist_does_not_stop_the_others(store):
 
 @pytest.fixture
 def command(monkeypatch):
-    sp = FakeSpotify(["b", "a"], ["x"], ["a", "y"], {"p": ("1", ["a", "c", "missing"])})
+    sp = FakeSpotify(["b", "a"], ["x"], ["a", "y"], {"p": ("1", ["a", "c", "missing"])}, shows=["s"], episodes=["1"])
     api = FakeYT(absent=["missing"])
     monkeypatch.setattr(auth, "spotify", lambda: sp)
     monkeypatch.setattr(auth, "youtube", lambda optional=False: YouTubeMusic(api))
@@ -680,7 +899,9 @@ def test_full_run_then_nothing_left(command, capsys):
     run, api = command
     assert run("run") == 0
     liked, albums, artists, lists = changes(api)
-    assert (liked, albums, sorted(artists), lists) == (["va", "vb"], ["OLx"], ["UCa", "UCy"], {"PL0": ["va", "vc"]})
+    assert (liked, albums, sorted(artists)) == (["va", "vb"], ["OLx"], ["UCa", "UCy"])
+    assert api.podcasts == ["PLs"] and lists.pop("SE") == ["e1"]
+    assert list(lists.values()) == [["va", "vc"]]
     capsys.readouterr()
     assert run("run") == 0
     out = capsys.readouterr().out
@@ -691,6 +912,303 @@ def test_only_chosen_parts_are_moved(command):
     run, api = command
     assert run("run", "albums", "playlists", "--yes") == 0
     assert changes(api) == ([], ["OLx"], [], {"PL0": ["va", "vc"]})
+
+
+def test_copy_opens_playlists_of_other_people(command, monkeypatch, capsys):
+    run, api = command
+    store = Store(config.DB)
+    playlists = {"theirs": ("1", None), "done": ("1", None), "mine": ("1", ["a"])}
+    spotify_reader.sync_playlists(FakeSpotify(playlists=playlists), store)
+    store.db.execute("UPDATE playlists SET name = 'List done' WHERE spotify_id = 'mine'")
+    store.db.commit()
+    store.close()
+    opened = []
+    monkeypatch.setattr(migrate.webbrowser, "open", opened.append)
+    assert run("copy", answer="") == 0
+    assert opened == ["https://open.spotify.com/playlist/theirs"]
+
+
+# --- Premium ----------------------------------------------------------------------------------------
+
+
+NO_PREMIUM = SpotifyException(403, -1, "url:\n Active premium subscription required for the owner of the app.")
+
+
+def lose_premium(monkeypatch, sp):
+    def refuse(*args, **kwargs):
+        raise NO_PREMIUM
+
+    for name in ("current_user_saved_tracks", "current_user_playlists", "playlist_items", "_get"):
+        monkeypatch.setattr(sp, name, refuse)
+
+
+def test_missing_premium_is_not_mistaken_for_an_unreadable_playlist(store, monkeypatch):
+    sp = FakeSpotify(playlists={"p": ("1", ["a"])})
+    lose_premium(monkeypatch, sp)
+    with pytest.raises(spotify_reader.NeedsPremium):
+        spotify_reader._read_playlist(sp, "p")
+    with pytest.raises(spotify_reader.NeedsPremium):
+        spotify_reader.sync_audiobooks(sp, store)
+
+
+def test_other_refusals_are_not_blamed_on_premium(monkeypatch):
+    sp = FakeSpotify(errors=[SpotifyException(403, -1, "url:\n User not registered in the Developer Dashboard")])
+    with pytest.raises(StopRun, match="User Management") as e:
+        spotify_reader.check_access(sp)
+    assert not isinstance(e.value, spotify_reader.NeedsPremium)
+
+
+def test_without_premium_only_history_moves(command, monkeypatch, capsys):
+    run, api = command
+    lose_premium(monkeypatch, auth.spotify())
+    assert run("run", "songs") == 1
+    assert "Premium" in capsys.readouterr().err
+    put_history([extended("Song h")])
+    assert run("run", "--yes") == 0
+    assert changes(api) == ([], [], [], {"PL0": ["vh"]})
+
+
+def test_history_needs_no_spotify_login(command, monkeypatch):
+    run, api = command
+    monkeypatch.setattr(auth, "spotify", lambda: pytest.fail("not needed"))
+    put_history([extended("Song h")])
+    assert run("run", "history", "--yes") == 0
+    assert api.playlists == {"PL0": ["vh"]}
+
+
+def test_what_was_read_before_still_moves_without_premium(command, monkeypatch):
+    run, api = command
+    assert run("run", "songs", "--dry-run") == 0
+    lose_premium(monkeypatch, auth.spotify())
+    assert run("run", "songs", "--yes") == 0
+    assert api.liked == ["va", "vb"]
+
+
+# --- the window -------------------------------------------------------------------------------------
+
+
+def patient_root():
+    """Opening many windows in one process, as only tests do, sometimes fails on Windows."""
+    for _ in range(10):
+        try:
+            return review_gui.new_root()
+        except tk.TclError as e:
+            if "display" in str(e):
+                pytest.skip(str(e))
+            error = e
+    raise error
+
+
+@pytest.fixture
+def window(command, monkeypatch, tmp_path):
+    """Opens the real window with fake services. window(accounts=False) starts without any login."""
+    run, api = command
+    sp = auth.spotify()
+    monkeypatch.setattr(auth, "spotify", lambda ask=True: sp)
+    monkeypatch.setattr(common, "output", common.output)  # put back afterwards
+    for name in ("SECRETS", "SPOTIFY_APP", "SPOTIFY_TOKEN", "YTM_HEADERS"):
+        monkeypatch.setattr(config, name, tmp_path / getattr(config, name).name)
+    opened = []
+    monkeypatch.setattr(app, "new_root", patient_root)
+
+    def open_window(accounts=True):
+        gc.collect()  # else the working thread may clean up the previous test's window, which Tk does not allow
+        if accounts:
+            for path in (config.SPOTIFY_APP, config.SPOTIFY_TOKEN, config.YTM_HEADERS):
+                path.write_text('{"client_id": "x"}')
+        opened.append(app.App())
+        settle(opened[-1])
+        return opened[-1], sp, api
+
+    yield open_window
+    for w in opened:
+        w.busy = False
+        if not w.closing:
+            w.close()
+
+
+def settle(w, until=None):
+    """Let the window work until its task is finished."""
+    end = time.monotonic() + 20
+    while w.busy if until is None else not until():
+        assert time.monotonic() < end, "the window is stuck"
+        w.root.update()
+    if until is None:
+        w.root.update()
+
+
+def usable(w):
+    return {part for part, (box, _) in w.checks.items() if str(box["state"]) == "normal"}
+
+
+def log(w):
+    return w.log.get("1.0", "end")
+
+
+def test_window_starts_locked_until_connected(window):
+    w, _, _ = window(accounts=False)
+    assert usable(w) == set() and str(w.find_button["state"]) == "disabled"
+    put_history([extended("Song h")])
+    w.refresh()
+    assert usable(w) == {"history"}
+
+
+def test_window_locks_parts_without_premium(window, monkeypatch):
+    w, sp, _ = window()
+    assert usable(w) == set(runner.PARTS) - {"history"}
+    lose_premium(monkeypatch, sp)
+    w.work("Checking", w._check_accounts, w._show_accounts)
+    settle(w)
+    assert usable(w) == set()
+    assert "not active" in w.account_labels["spotify"]["text"]
+    assert "Premium" in w.reasons["songs"]["text"]
+
+
+def test_window_finds_then_moves_after_asking(window, monkeypatch):
+    w, _, api = window()
+    w.find_button.invoke()
+    settle(w)
+    assert changes(api) == ([], [], [], {})
+    assert w.numbers["songs"]["ready"]["text"] == "2" and w.review_button["text"] == "Review (1)"
+    assert "python" not in log(w)
+
+    questions = []
+    for answer, liked in ((False, []), (True, ["va", "vb"])):
+        monkeypatch.setattr(app.messagebox, "askyesno", lambda title, text, parent: questions.append(text) or answer)
+        w.move_button.invoke()
+        settle(w)
+        assert api.liked == liked
+    assert 'as "Me"' in questions[0] and "like 2 songs" in questions[0]
+    assert w.numbers["songs"]["moved"]["text"] == "2"
+
+
+def test_window_moves_only_what_is_ticked(window, monkeypatch):
+    w, _, api = window()
+    monkeypatch.setattr(app.messagebox, "askyesno", lambda *a, **k: True)
+    for part, (box, _) in w.checks.items():
+        if part != "albums" and str(box["state"]) == "normal":
+            box.invoke()
+    w.move_button.invoke()
+    settle(w)
+    assert changes(api) == ([], ["OLx"], [], {})
+
+
+def test_window_can_stop_and_continue(window, monkeypatch):
+    w, _, api = window()
+    search = api.search
+
+    def stop_at_second(*args, **kwargs):
+        monkeypatch.setattr(api, "search", search)
+        w.output.stop.set()
+        return search(*args, **kwargs)
+
+    monkeypatch.setattr(api, "search", stop_at_second)
+    w.find_button.invoke()
+    settle(w)
+    assert "You stopped it" in log(w) and w.status["text"] == "Stopped."
+    assert w.numbers["songs"]["ready"]["text"] == "1" and w.numbers["songs"]["pending"]["text"] == "1"
+    w.find_button.invoke()
+    settle(w)
+    assert w.numbers["songs"]["ready"]["text"] == "2"
+
+
+def test_window_survives_an_unexpected_error(window, monkeypatch):
+    w, _, _ = window()
+    monkeypatch.setattr(runner, "run", lambda *a: 1 / 0)
+    w.find_button.invoke()
+    settle(w)
+    assert "ZeroDivisionError" in log(w) and (config.DATA / "error.log").exists()
+    assert str(w.find_button["state"]) == "normal"
+
+
+def test_window_review_counts_down(window):
+    w, _, _ = window()
+    w.find_button.invoke()
+    settle(w)
+    w.review_button.invoke()
+    w.root.update()
+    w.review_window.skip()
+    w.root.update()
+    assert '"Move" button' in w.review_window.details["text"]
+    w.review_window.root.destroy()
+    w.refresh()
+    assert str(w.review_button["state"]) == "disabled"
+
+
+def find(parent, kind, text=None):
+    for child in parent.winfo_children():
+        if child.winfo_class() == kind and (text is None or child["text"] == text):
+            return child
+        if found := find(child, kind, text):
+            return found
+
+
+def test_window_connects_both_accounts(window, monkeypatch):
+    w, sp, api = window(accounts=False)
+    clipboard = []
+    monkeypatch.setattr(w, "_copy", clipboard.append)  # leave the real clipboard alone
+    monkeypatch.setattr(w.root, "clipboard_get", lambda: "copied request")
+
+    def connect_youtube(text):
+        assert text == "copied request"
+        if not clipboard and not attempts:
+            attempts.append(text)
+            raise StopRun("Wrong request.")
+        return "Me"
+
+    attempts = []
+    monkeypatch.setattr(auth, "connect_youtube", connect_youtube)
+    w.connect_youtube()
+    dialog = w.root.winfo_children()[-1]
+    find(dialog, "TButton", "I copied it").invoke()
+    settle(w)
+    assert find(dialog, "TLabel", "Wrong request.") and clipboard == [] and not w.accounts["youtube"].connected
+    find(dialog, "TButton", "I copied it").invoke()
+    settle(w)
+    assert w.accounts["youtube"].connected and clipboard == [" "] and not dialog.winfo_exists()
+
+    monkeypatch.setattr(auth, "connect_spotify", lambda client_id: sp)
+    w.connect_spotify()
+    dialog = w.root.winfo_children()[-1]
+    entry = find(dialog, "TEntry")
+    entry.insert(0, "not an id")
+    find(dialog, "TButton", "Connect").invoke()
+    assert not w.busy
+    entry.delete(0, "end")
+    entry.insert(0, "a" * 32)
+    find(dialog, "TButton", "Connect").invoke()
+    settle(w)
+    assert w.accounts["spotify"].premium and "songs" in usable(w)
+
+
+def test_every_hint_has_a_button():
+    used = set()
+    for path in config.ROOT.glob("*.py"):
+        if not path.name.startswith("test_"):
+            used |= set(re.findall(r"""how\(["']([^"']+)["']\)""", path.read_text(encoding="utf-8")))
+    assert used and used <= set(app.BUTTONS)
+
+
+def test_spotify_login_gives_up_and_can_be_stopped(monkeypatch):
+    monkeypatch.setattr(config, "REDIRECT_URI", "http://127.0.0.1:8899/callback")
+    login = auth._Login(client_id="x", redirect_uri=config.REDIRECT_URI, scope="s", state="right")
+    monkeypatch.setattr(login, "_open_auth_url", lambda: None)
+    monkeypatch.setattr(auth, "LOGIN_TIMEOUT", 0)
+    with pytest.raises(SpotifyOauthError, match="in time"):
+        login._get_auth_response_local_server(8899)
+
+    monkeypatch.setattr(auth, "LOGIN_TIMEOUT", 30)
+    for query, expected in (("code=c&state=right", "c"), ("code=c&state=wrong", None), ("error=denied&state=right", None)):
+        def visit(query=query):
+            requests.get("http://127.0.0.1:8899/favicon.ico", timeout=5)  # must not end the wait
+            requests.get(f"http://127.0.0.1:8899/callback?{query}", timeout=5)
+
+        monkeypatch.setattr(login, "_open_auth_url", lambda: threading.Thread(target=visit).start())
+        if expected:
+            assert login._get_auth_response_local_server(8899) == expected
+        else:
+            with pytest.raises(SpotifyOauthError):
+                login._get_auth_response_local_server(8899)
 
 
 # --- copied browser login ----------------------------------------------------------------------

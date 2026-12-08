@@ -1,23 +1,22 @@
-"""Move a Spotify library to YouTube Music. Run `python migrate.py -h` for commands."""
+"""Move a Spotify library to YouTube Music. Opens the window, or runs one command: see `python migrate.py -h`."""
 import argparse
 import sys
+import webbrowser
 
 import auth
 import config
-import spotify_reader
+import runner
 import transfer
 from common import StopRun, plural, say
-from reports import export, summary
+from reports import export, overview, summary
+from runner import PARTS
 from store import KINDS, NEEDS_REVIEW, Store
-from youtube_music import LimitReached
 
-# In this order: songs teach the tool which YouTube channel belongs to which artist.
-PARTS = {
-    "songs": spotify_reader.sync_songs,
-    "playlists": spotify_reader.sync_playlists,
-    "albums": spotify_reader.sync_albums,
-    "artists": spotify_reader.sync_artists,
-}
+
+def cmd_window(args) -> None:
+    from app import App
+
+    App().run()
 
 
 def cmd_setup(args) -> None:
@@ -29,61 +28,23 @@ def cmd_setup(args) -> None:
 
 
 def cmd_run(args) -> None:
-    what = set(args.what or PARTS)
-    kinds = [k for k in KINDS if f"{k}s" in what or (k == "song" and "playlists" in what)]
-    scope = "all" if {"songs", "playlists"} <= what else "library" if "songs" in what else "playlists"
-
-    store = Store(config.DB)
-    sp, ytm = auth.spotify(), auth.youtube()
-    account = ytm.account_name()
-    say(f"YouTube Music account: {account}")
+    confirm = None if args.dry_run else (lambda account, plan: True) if args.yes else _confirm
     try:
-        for part, sync in PARTS.items():
-            if part in what:
-                sync(sp, store, full=args.refresh)
-
-        say("Reading your YouTube Music library...")
-        existing = {kind: ytm.existing(kind) for kind in kinds}
-        say("  Already there: " + ", ".join(plural(len(found), kind) for kind, found in existing.items()))
-
-        if plan := transfer.search_plan(store, kinds, scope, args.limit):
-            say(plan)
-        for kind in kinds:
-            transfer.match_items(store, ytm, kind, existing[kind], scope if kind == "song" else "all", args.limit)
-
-        plan = transfer.add_plan(store, what, args.limit)
-        if args.dry_run:
-            say(f"\nDry run, nothing was changed. The real run would:\n{plan or '  add nothing'}")
-            say("Matches are saved, so it will not search again.")
-        elif not plan:
-            say("\nNothing new to add.")
-        elif args.yes or _confirm(account, plan):
-            _add(store, ytm, what, existing, args.limit)
-    except LimitReached as e:
-        raise StopRun(f"YouTube Music asks to try again later: {e}") from e
-    finally:  # also after Ctrl+C or a rate limit
-        export(store)
-        summary(store)
-        store.close()
+        runner.run(set(args.what or PARTS), confirm, args.limit, args.refresh)
+    finally:
+        _summary()
 
 
 def _confirm(account: str, plan: str) -> bool:
     say(f'\nOn YouTube Music, as "{account}", this will:\n{plan}')
-    if input("Continue? [y/N] ").strip().lower() in ("y", "yes"):
-        return True
-    say("Nothing was changed.")
-    return False
+    return input("Continue? [y/N] ").strip().lower() in ("y", "yes")
 
 
-def _add(store: Store, ytm, what: set[str], existing: dict, limit: int | None) -> None:
-    added = 0
-    for kind in KINDS:
-        if f"{kind}s" in what:
-            added += transfer.add_items(store, ytm, kind, existing[kind], limit)
-    if "playlists" in what:
-        transfer.build_playlists(store, ytm, limit)
-    if added:
-        transfer.check(store, ytm)
+def _summary() -> None:
+    store = Store(config.DB)
+    if overview(store):  # something was read from Spotify
+        summary(store)
+    store.close()
 
 
 def cmd_review(args) -> None:
@@ -97,6 +58,25 @@ def cmd_review(args) -> None:
     export(store)
     summary(store)
     print("Add what you chose: python migrate.py run")
+
+
+def cmd_copy(args) -> None:
+    """Spotify does not let apps read playlists of other people, but you can copy them in Spotify itself."""
+    blocked = [p for p in Store(config.DB).playlists() if p.blocked and not p.copied]
+    if not blocked:
+        print("No playlists to copy. If you have not done so yet, first run: python migrate.py run playlists --dry-run")
+        return
+    print(
+        f"""{plural(len(blocked), 'playlist')} to copy. For each one, in the Spotify desktop app or web player:
+  1. Click a song, then press Ctrl+A to select all songs.
+  2. Right-click, choose "Add to playlist", then "New playlist".
+  3. Give the new playlist the same name, so this tool knows it is done.
+"""
+    )
+    for n, p in enumerate(blocked, 1):
+        if input(f"[{n}/{len(blocked)}] {p.name}: press Enter to open it, or type s to skip: ").strip().lower() != "s":
+            webbrowser.open(p.url)
+    print("\nWhen you have copied them: python migrate.py run playlists")
 
 
 def cmd_verify(args) -> None:
@@ -123,10 +103,12 @@ def part(text: str) -> str:
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252, titles do not fit
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        if stream:  # there is none when started without a console
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(description="Move a Spotify library to YouTube Music.")
-    commands = parser.add_subparsers(dest="command", required=True)
+    parser.set_defaults(run=cmd_window)
+    commands = parser.add_subparsers(title="commands", description="Without a command, the window opens.")
 
     p = commands.add_parser("setup", help="connect your accounts, step by step")
     p.add_argument("service", nargs="?", choices=["all", "spotify", "youtube"], default="all")
@@ -143,6 +125,9 @@ def main() -> int:
     p = commands.add_parser("review", help="pick from up to 30 alternatives in a window")
     p.set_defaults(run=cmd_review)
 
+    p = commands.add_parser("copy", help="copy playlists other people own, so they can be moved")
+    p.set_defaults(run=cmd_copy)
+
     p = commands.add_parser("verify", help="check that everything added is in your library")
     p.add_argument("--requeue", action="store_true", help="add missing ones again on the next run")
     p.set_defaults(run=cmd_verify)
@@ -151,6 +136,8 @@ def main() -> int:
     p.set_defaults(run=cmd_export)
 
     args = parser.parse_args()
+    for folder in (config.COVERS, config.HISTORY):  # there from the start, so they are easy to find
+        folder.mkdir(exist_ok=True)
     try:
         args.run(args)
     except StopRun as e:

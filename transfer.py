@@ -2,7 +2,7 @@
 from collections import Counter
 from dataclasses import dataclass, field
 
-from common import StopRun, bar, human_time, plural, say
+from common import StopRun, bar, how, human_time, plural, say
 from matcher import REVIEW_SCORE, Candidate, SongIndex
 from store import KINDS, Item, Playlist, Store
 from youtube_music import LimitReached, Refused, YouTubeMusic
@@ -11,10 +11,10 @@ MAX_FAILURES_IN_A_ROW = 5
 PLAYLIST_BATCH = 50
 
 # Rough seconds per item, only for the estimate shown before starting. The bars measure the real speed.
-SEARCH_SECONDS = {"song": 1.3, "album": 2.0, "artist": 0.8}
+SEARCH_SECONDS = {"song": 1.3, "album": 2.0, "artist": 0.8, "podcast": 0.8, "episode": 0.8}
 ADD_SECONDS = 1.6
 
-VERBS = {"song": "like", "album": "save", "artist": "subscribe to"}
+VERBS = {"song": "like", "album": "save", "artist": "subscribe to", "podcast": "save", "episode": "save"}
 
 
 # --- finding ------------------------------------------------------------------------
@@ -54,11 +54,11 @@ def match_items(
     ytm: YouTubeMusic,
     kind: str,
     existing: list[Candidate],
-    scope: str = "all",
+    parts: set[str] | None = None,
     limit: int | None = None,
 ) -> None:
     """Find a counterpart for everything pending. Changes nothing on YouTube Music."""
-    pending = store.items(kind, "pending", scope=scope, limit=limit)
+    pending = store.items(kind, "pending", parts=parts, limit=limit)
     if not pending:
         return
     known = _known(store, kind, existing)
@@ -126,8 +126,8 @@ def _match_one(store: Store, ytm: YouTubeMusic, item: Item, known: Known) -> tup
 def add_items(
     store: Store, ytm: YouTubeMusic, kind: str, existing: list[Candidate], limit: int | None = None
 ) -> int:
-    """Like songs, save albums or subscribe to artists, oldest first. Returns how many were added."""
-    ready = store.items(kind, "matched", scope="library", limit=limit)
+    """Like, save or subscribe, oldest first. Returns how many were added."""
+    ready = store.items(kind, "matched", parts={"songs"}, limit=limit)
     if not ready:
         return 0
     done = _ids(existing)
@@ -165,13 +165,13 @@ def add_items(
     return count
 
 
-def ready_playlists(store: Store, limit: int | None = None) -> list[Playlist]:
-    return [p for p in store.playlists() if p.ready][:limit]
+def ready_playlists(store: Store, parts: set[str], limit: int | None = None) -> list[Playlist]:
+    return [p for p in store.playlists() if p.ready and p.part in parts][:limit]
 
 
-def build_playlists(store: Store, ytm: YouTubeMusic, limit: int | None = None) -> int:
+def build_playlists(store: Store, ytm: YouTubeMusic, parts: set[str], limit: int | None = None) -> int:
     """Create playlists and add the songs still missing from them. Returns how many songs were added."""
-    ready = ready_playlists(store, limit)
+    ready = ready_playlists(store, parts, limit)
     if not ready:
         return 0
     count = 0
@@ -237,35 +237,35 @@ def _fill(store: Store, ytm: YouTubeMusic, playlist: Playlist, progress) -> int:
 # --- planning and checking -------------------------------------------------------------------
 
 
-def search_plan(store: Store, kinds: list[str], scope: str, limit: int | None) -> str:
-    counts = {k: len(store.items(k, "pending", scope=scope if k == "song" else "all", limit=limit)) for k in kinds}
+def search_plan(store: Store, kinds: list[str], parts: set[str], limit: int | None) -> str:
+    counts = {k: len(store.items(k, "pending", parts=parts, limit=limit)) for k in kinds}
     if not any(counts.values()):
         return ""
     parts = ", ".join(plural(n, k) for k, n in counts.items() if n)
-    return f"To find: {parts}. About {human_time(sum(SEARCH_SECONDS[k] * n for k, n in counts.items()))}."
+    return f"To find: {parts}. Takes {human_time(sum(SEARCH_SECONDS[k] * n for k, n in counts.items()))}."
 
 
-def add_plan(store: Store, what: set[str], limit: int | None) -> str:
+def add_plan(store: Store, parts: set[str], limit: int | None) -> str:
     """What would be added, or an empty string if there is nothing."""
     lines, seconds = [], 0.0
     for kind in KINDS:
-        if f"{kind}s" in what and (n := len(store.items(kind, "matched", scope="library", limit=limit))):
+        if f"{kind}s" in parts and (n := len(store.items(kind, "matched", parts={"songs"}, limit=limit))):
             lines.append(f"  {VERBS[kind]} {plural(n, kind)}")
             seconds += n * ADD_SECONDS
-    if "playlists" in what and (ready := ready_playlists(store, limit)):
+    if ready := ready_playlists(store, parts, limit):
         songs = sum(len(p.todo) for p in ready)
         lines.append(f"  fill {plural(len(ready), 'private playlist')} with {plural(songs, 'song')}")
         seconds += ADD_SECONDS * (2 * len(ready) + songs / PLAYLIST_BATCH)
         if undecided := sum(p.undecided for p in ready):
             lines.append(
-                f"    {plural(undecided, 'playlist song')} still to decide in: python migrate.py review\n"
+                f"    {plural(undecided, 'playlist song')} still to decide: {how('review')}\n"
                 "    Decide first to keep the order. Songs added later go to the end of a playlist."
             )
-    return "\n".join([*lines, f"  About {human_time(seconds)}."]) if lines else ""
+    return "\n".join([*lines, f"  This takes {human_time(seconds)}."]) if lines else ""
 
 
-def check(store: Store, ytm: YouTubeMusic, requeue: bool = False) -> None:
-    """Compare what this tool added with what YouTube Music now lists."""
+def check(store: Store, ytm: YouTubeMusic, requeue: bool = False) -> int:
+    """Compare what this tool added with what YouTube Music now lists. Returns how many are missing."""
     missing: list[Item] = []
     for kind in KINDS:
         ours = store.items(kind, "added")
@@ -294,5 +294,6 @@ def check(store: Store, ytm: YouTubeMusic, requeue: bool = False) -> None:
             store.update(item, "matched", item.target_id, item.note)
         say(f"{len(missing)} will be added again on the next run.")
     elif missing:
-        say("New entries can take a few minutes to show. Check later with: python migrate.py verify")
-        say("If they stay missing: python migrate.py verify --requeue")
+        say(f"New entries can take a few minutes to show. Check later: {how('verify')}")
+        say(f"If they stay missing: {how('verify --requeue')}")
+    return len(missing)

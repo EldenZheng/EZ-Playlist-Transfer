@@ -4,10 +4,15 @@ import html
 import requests
 from spotipy.exceptions import SpotifyException
 
-from common import StopRun, bar, say, wait
+from common import StopRun, bar, how, say, wait
+from covers import save_covers
 
 MAX_ATTEMPTS = 6
 MAX_WAIT = 300  # seconds; a longer wait means stop and resume later
+
+
+class NeedsPremium(StopRun):
+    """Spotify answers only to apps whose owner has Premium."""
 
 
 def _call(function, *args, unreadable_ok: bool = False, **kwargs) -> dict | None:
@@ -23,19 +28,33 @@ def _call(function, *args, unreadable_ok: bool = False, **kwargs) -> dict | None
                 wait(seconds + 1, "Spotify rate limit")
             elif e.http_status >= 500:
                 wait(5 * 2**attempt, f"Spotify error {e.http_status}")
+            elif e.http_status == 403 and "premium" in e.msg.lower():
+                raise NeedsPremium(
+                    "Spotify is locked: it needs an active Premium subscription on the account that created the app.\n"
+                    "After a change of subscription, it can take a few hours to unlock."
+                ) from e
             elif unreadable_ok and e.http_status in (403, 404):
                 return None
             elif e.http_status in (401, 403):
                 raise StopRun(
                     f"Spotify refused access ({e.http_status}): {e.msg}\n"
-                    "Check that the app owner has Premium and that your account is listed under\n"
-                    "User Management in the dashboard, then run: python migrate.py setup spotify"
+                    "If someone else created the app, they must add you under User Management in the dashboard.\n"
+                    f"Then use: {how('setup spotify')}"
                 ) from e
             else:
                 raise
         except (requests.ConnectionError, requests.Timeout):
             wait(5 * 2**attempt, "Spotify connection problem")
     raise StopRun("Spotify is not responding. Try again later.")
+
+
+def check_access(sp) -> int:
+    """The number of liked songs, or NeedsPremium.
+
+    Spotify no longer tells apps which subscription someone has. It refuses every request
+    if the owner of the app has no Premium, so a small request gives the answer.
+    """
+    return _call(sp.current_user_saved_tracks, limit=1)["total"]
 
 
 # --- turning Spotify's answers into rows ------------------------------------------------
@@ -78,7 +97,7 @@ def parse_album(album: dict | None) -> dict | None:
     }
 
 
-# --- liked songs and saved albums ----------------------------------------------------------
+# --- everything saved: songs, albums, podcasts, episodes ----------------------------------------------------------
 
 
 def _sync_saved(store, kind: str, label: str, fetch, parse, full: bool) -> int:
@@ -128,6 +147,51 @@ def sync_albums(sp, store, full: bool = False) -> int:
         return parse_album(saved.get("album") or saved.get("item"))
 
     return _sync_saved(store, "album", "Reading albums", sp.current_user_saved_albums, parse, full)
+
+
+def sync_podcasts(sp, store, full: bool = False) -> int:
+    def parse(saved):
+        show = saved.get("show") or {}
+        publisher = show.get("publisher")  # being phased out by Spotify, only used for display
+        return show.get("id") and {
+            "id": show["id"],
+            "title": show.get("name") or "",
+            "artists": [publisher] if publisher else [],
+        }
+
+    return _sync_saved(store, "podcast", "Reading podcasts", sp.current_user_saved_shows, parse, full)
+
+
+def sync_episodes(sp, store, full: bool = False) -> int:
+    def parse(saved):
+        episode = saved.get("episode") or {}
+        show = (episode.get("show") or {}).get("name")
+        return episode.get("id") and {
+            "id": episode["id"],
+            "title": episode.get("name") or "",
+            "artists": [show] if show else [],
+            "duration": round((episode.get("duration_ms") or 0) / 1000),
+        }
+
+    return _sync_saved(store, "episode", "Reading episodes", sp.current_user_saved_episodes, parse, full)
+
+
+def sync_audiobooks(sp, store, full: bool = False) -> int:
+    """YouTube Music has no audiobooks, so they are only listed in a report."""
+    books: list[dict] = []
+    while True:
+        # spotipy has no function for this one. Countries without audiobooks may get an error.
+        page = _call(sp._get, "me/audiobooks", limit=50, offset=len(books), unreadable_ok=True)
+        entries = (page or {}).get("items") or []
+        for entry in entries:
+            book = (entry or {}).get("audiobook") or entry or {}
+            authors = ", ".join(a["name"] for a in book.get("authors") or [] if a.get("name"))
+            url = (book.get("external_urls") or {}).get("spotify") or ""
+            books.append({"name": book.get("name") or "", "authors": authors, "url": url})
+        if not entries or not page.get("next"):
+            break
+    store.set_audiobooks(books)
+    return len(books)
 
 
 # --- followed artists --------------------------------------------------------------------------
@@ -210,7 +274,8 @@ def sync_playlists(sp, store, full: bool = False) -> int:
         else:
             store.save_playlist(info, *content)
     store.keep_playlists({p["id"] for p in found})
+    save_covers(store, found, full)
     if blocked:
         say(f"  Spotify does not let apps read these, because someone else owns them: {', '.join(blocked)}")
-        say("  To move one, copy its songs into a new playlist of your own in Spotify, then run again.")
+        say(f"  You can copy them to playlists of your own, step by step: {how('copy')}")
     return len(found)

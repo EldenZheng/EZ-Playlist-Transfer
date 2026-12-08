@@ -1,4 +1,4 @@
-"""Window for choosing between alternatives. Only records choices; `migrate.py run` does the adding."""
+"""Window for choosing between alternatives. Only records choices; the next run does the adding."""
 import queue
 import sys
 import threading
@@ -6,6 +6,7 @@ import tkinter as tk
 import webbrowser
 from tkinter import ttk
 
+from common import how
 from config import MAX_ALTERNATIVES
 from matcher import REVIEW_SCORE, Candidate, Song, rank
 from store import KINDS, NEEDS_REVIEW, Item, Store
@@ -22,6 +23,25 @@ def size(s: Song) -> str:
     return clock(s.duration) if s.duration else ""
 
 
+def new_root() -> tk.Tk:
+    """The first window of the program, with the look all windows share."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled displays
+    root = tk.Tk()
+    scale = scale_of(root)
+    style = ttk.Style(root)
+    style.configure("Treeview", rowheight=round(26 * scale), font=("Segoe UI", 10))
+    style.configure("Treeview.Heading", font=("Segoe UI", 9))
+    style.configure("TButton", padding=(round(12 * scale), round(5 * scale)))
+    return root
+
+
+def scale_of(window: tk.Misc) -> float:
+    return window.winfo_fpixels("1i") / 96
+
+
 class ReviewApp:
     COLUMNS = (
         ("score", "Match", 60),
@@ -32,7 +52,7 @@ class ReviewApp:
         ("notes", "Differences", 260),
     )
 
-    def __init__(self, store: Store, ytm):
+    def __init__(self, store: Store, ytm, parent: tk.Tk | None = None):
         self.store = store
         self.ytm = ytm
         waiting = [item for kind in KINDS for item in store.items(kind, *NEEDS_REVIEW)]
@@ -42,13 +62,9 @@ class ReviewApp:
         self.history: list[tuple[Item, int]] = []
         self.results: queue.Queue = queue.Queue()
 
-        if sys.platform == "win32":
-            import ctypes
-
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled displays
-        self.root = tk.Tk()
+        self.root = tk.Toplevel(parent) if parent else new_root()
         self.root.title("Review matches")
-        self.scale = self.root.winfo_fpixels("1i") / 96
+        self.scale = scale_of(self.root)
         self.root.geometry(f"{self.px(1380)}x{self.px(760)}")
         self.root.minsize(self.px(900), self.px(500))
         self._build()
@@ -67,11 +83,6 @@ class ReviewApp:
     # --- layout ---
 
     def _build(self) -> None:
-        style = ttk.Style()
-        style.configure("Treeview", rowheight=self.px(26), font=("Segoe UI", 10))
-        style.configure("Treeview.Heading", font=("Segoe UI", 9))
-        style.configure("TButton", padding=(self.px(12), self.px(5)))
-
         panes = ttk.PanedWindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=self.px(12), pady=self.px(12))
 
@@ -81,7 +92,7 @@ class ReviewApp:
         self.left_label.pack(anchor="w")
         self.progress = ttk.Progressbar(left, maximum=len(self.items))
         self.progress.pack(fill="x", pady=self.px(6))
-        self.list = self._tree(left, (("name", "From Spotify", 220), ("kind", "Type", 60), ("state", "Status", 80)))
+        self.list = self._tree(left, (("name", "From Spotify", 180), ("kind", "Type", 65), ("state", "Status", 75)))
         self.list.bind("<<TreeviewSelect>>", lambda e: self._show_item())
 
         right = ttk.Frame(panes, padding=(self.px(12), 0, 0, 0))
@@ -153,7 +164,7 @@ class ReviewApp:
         if not keys:
             self.current = None
             self.title["text"] = "All done"
-            self.details["text"] = "Close this window, then run: python migrate.py run"
+            self.details["text"] = f"Close this window, then use: {how('run')}"
             self.choices.delete(*self.choices.get_children())
             self.query.delete(0, "end")
             self.status["text"] = ""
@@ -273,6 +284,8 @@ class ReviewApp:
             self.results.put((item, [], e))
 
     def _poll(self) -> None:
+        if not self.root.winfo_exists():
+            return
         while not self.results.empty():
             item, found, error = self.results.get()
             self.search_button["state"] = "normal"
