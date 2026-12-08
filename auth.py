@@ -16,7 +16,8 @@ from ytmusicapi import YTMusic
 from ytmusicapi.exceptions import YTMusicError
 
 import config
-from clients import StopRun, YouTubeMusic
+from common import StopRun
+from youtube_music import YouTubeMusic
 
 logging.getLogger("spotipy").setLevel(logging.CRITICAL)  # errors are reported by this tool instead
 
@@ -58,7 +59,7 @@ def _spotify_client(client_id: str) -> spotipy.Spotify:
         cache_handler=CacheFileHandler(cache_path=str(config.SPOTIFY_TOKEN)),
     )
     # A plain session turns off spotipy's own retries, which would silently sleep
-    # through a Retry-After of several hours. clients.py handles retries.
+    # through a Retry-After of several hours. spotify_reader.py handles retries.
     return spotipy.Spotify(auth_manager=manager, requests_session=requests.Session(), requests_timeout=30)
 
 
@@ -88,8 +89,12 @@ def spotify() -> spotipy.Spotify:
     if not config.SPOTIFY_APP.exists() or not config.SPOTIFY_TOKEN.exists():
         raise StopRun("Spotify is not set up. Run: python migrate.py setup")
     sp = _spotify_client(json.loads(config.SPOTIFY_APP.read_text(encoding="utf-8"))["client_id"])
+    manager = sp.auth_manager
+    token = manager.cache_handler.get_cached_token() or {}
+    if not set(config.SPOTIFY_SCOPE.split()) <= set((token.get("scope") or "").split()):
+        print("Spotify needs your approval for more read access. Approve it in the browser window that opens...")
     try:
-        sp.auth_manager.get_access_token()
+        manager.get_access_token()  # opens the browser by itself if the saved approval is not enough
     except SpotifyOauthError as e:
         raise StopRun(f"Spotify login expired: {e}\nRun: python migrate.py setup spotify") from e
     return sp
@@ -193,4 +198,4 @@ def youtube(optional: bool = False) -> YouTubeMusic:
         api = YTMusic()
     else:
         raise StopRun("YouTube Music is not set up. Run: python migrate.py setup")
-    return YouTubeMusic(api, config.SEARCH_DELAY, config.LIKE_DELAY)
+    return YouTubeMusic(api, config.SEARCH_DELAY, config.WRITE_DELAY)

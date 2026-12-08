@@ -1,6 +1,6 @@
-"""Score YouTube Music results against a Spotify track.
+"""Score YouTube Music results against a Spotify song, album or artist.
 
-A song is accepted automatically only if it clears every gate in `judge`.
+A result is accepted automatically only if it clears every gate in its judge function.
 Anything doubtful goes to a person, because a wrong like is worse than a question.
 """
 import re
@@ -21,17 +21,24 @@ REVIEW_SCORE = 60  # below this the best result is probably a different song
 
 @dataclass
 class Song:
+    """A song, album or artist. `title` is the name; fields that do not apply stay empty."""
+
     title: str
-    artists: list[str]
+    artists: list[str] = field(default_factory=list)
     album: str = ""
     duration: int = 0  # seconds, 0 = unknown
     explicit: bool | None = None
+    year: int = 0  # albums
+    tracks: int = 0  # albums
 
 
 @dataclass
 class Candidate(Song):
-    video_id: str = ""
+    id: str = ""  # video id, album browse id or artist channel id
+    kind: str = "song"
     is_song: bool = True  # False for music videos and user uploads
+    artist_ids: list[str | None] = field(default_factory=list)
+    playlist_id: str = ""  # albums: second id, which search results do not always have
     score: float = 0.0
     problems: list[str] = field(default_factory=list)
 
@@ -41,10 +48,15 @@ class Candidate(Song):
 
     @property
     def url(self) -> str:
-        return f"https://music.youtube.com/watch?v={self.video_id}"
+        return youtube_url(self.kind, self.id)
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def youtube_url(kind: str, target_id: str) -> str:
+    path = {"song": "watch?v=", "album": "browse/", "artist": "channel/"}[kind]
+    return f"https://music.youtube.com/{path}{target_id}"
 
 
 # --- text normalisation -----------------------------------------------------
@@ -72,6 +84,8 @@ _OPEN_NOISE = re.compile(
 _ALBUM_NOISE = re.compile(
     r"\b(?:deluxe|expanded|remaster(?:ed)?|anniversary|special|bonus|edition|version|single|ep)\b", re.I
 )
+
+_EDITION = re.compile(r"\b(?:deluxe|expanded|anniversary|special|bonus|collector'?s|super|complete)\b", re.I)
 
 # Words that do change which recording it is. Compared as sets between titles.
 _MARKERS = {
@@ -243,6 +257,15 @@ def duration_score(source: int, other: int) -> float:
 
 def judge(source: Song, candidate: Candidate) -> Candidate:
     """Fill in score and the list of reasons, if any, it needs a person to check."""
+    score, problems = _JUDGES[candidate.kind](source, candidate)
+    candidate.score = round(max(0.0, score), 1)
+    if not problems and candidate.score < AUTO_SCORE:
+        problems.append("low overall score")
+    candidate.problems = problems
+    return candidate
+
+
+def _judge_song(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
     title = title_score(source.title, candidate.title)
     artist = artist_score(source.artists, candidate.artists)
     if artist < AUTO_ARTIST and same_artist_other_script(source, candidate):
@@ -282,19 +305,63 @@ def judge(source: Song, candidate: Candidate) -> Candidate:
         score -= 5
     if None not in (source.explicit, candidate.explicit) and source.explicit != candidate.explicit:
         score -= 3  # only breaks ties between explicit and clean
+    return score, problems
 
-    candidate.score = round(max(0.0, score), 1)
-    if not problems and candidate.score < AUTO_SCORE:
-        problems.append("low overall score")
-    candidate.problems = problems
-    return candidate
+
+def _judge_album(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
+    """The track count is checked later, because it takes another request."""
+    title = title_score(source.title, candidate.title)
+    artist = artist_score(source.artists, candidate.artists)
+    same_year = bool(source.year) and source.year == candidate.year
+    if (
+        artist < AUTO_ARTIST
+        and same_year
+        and source.artists
+        and candidate.artists
+        and _is_latin(source.artists[0]) != _is_latin(candidate.artists[0])
+        and full_title_score(source.title, candidate.title) >= 95
+    ):
+        artist = 90.0  # same name in another script
+    score = 0.5 * title + 0.4 * artist + (10 if same_year else 5)  # reissues often carry another year
+
+    problems = []
+    if title < AUTO_TITLE:
+        problems.append("title differs")
+    if artist < AUTO_ARTIST:
+        problems.append("artist differs")
+        if artist < 60:
+            score -= 10
+    if odd := markers(source.title) ^ markers(candidate.title):
+        problems.append("other version: " + ", ".join(sorted(odd)))
+        score -= 15
+    if bool(_EDITION.search(source.title)) != bool(_EDITION.search(candidate.title)):
+        problems.append("other edition")
+        score -= 5
+    if numbers(source.title) != numbers(candidate.title):
+        problems.append("numbers in title differ")
+        score -= 8
+    if None not in (source.explicit, candidate.explicit) and source.explicit != candidate.explicit:
+        score -= 3
+    return score, problems
+
+
+def _judge_artist(source: Song, candidate: Candidate) -> tuple[float, list[str]]:
+    score = _ratio(_name(source.title), _name(candidate.title))
+    return score, [] if score >= 95 else ["name differs"]
+
+
+_JUDGES = {"song": _judge_song, "album": _judge_album, "artist": _judge_artist}
 
 
 def rank(source: Song, candidates: list[Candidate], limit: int) -> list[Candidate]:
     """Judge, drop repeats, and sort best first. Automatic matches always lead."""
-    unique = {c.video_id: judge(source, c) for c in reversed(candidates) if c.video_id}
+    unique = {c.id: judge(source, c) for c in reversed(candidates) if c.id}
     ordered = list(unique.values())[::-1]  # keep YouTube's order among equal scores
-    return sorted(ordered, key=lambda c: (not c.auto, -c.score))[:limit]
+    return best_first(ordered)[:limit]
+
+
+def best_first(candidates: list[Candidate]) -> list[Candidate]:
+    return sorted(candidates, key=lambda c: (not c.auto, -c.score))
 
 
 def same_recording(a: Song, b: Song) -> bool:

@@ -1,4 +1,4 @@
-"""Window for choosing between alternatives. Only records choices; `migrate.py run` does the liking."""
+"""Window for choosing between alternatives. Only records choices; `migrate.py run` does the adding."""
 import queue
 import sys
 import threading
@@ -7,12 +7,19 @@ import webbrowser
 from tkinter import ttk
 
 from config import MAX_ALTERNATIVES
-from matcher import REVIEW_SCORE, Candidate, rank
-from store import NEEDS_REVIEW, Store, Track
+from matcher import REVIEW_SCORE, Candidate, Song, rank
+from store import KINDS, NEEDS_REVIEW, Item, Store
 
 
 def clock(seconds: int) -> str:
     return f"{seconds // 60}:{seconds % 60:02d}" if seconds else "?"
+
+
+def size(s: Song) -> str:
+    """Length of a song, or year and track count of an album."""
+    if s.year or s.tracks:
+        return ", ".join(filter(None, [str(s.year or ""), f"{s.tracks} tracks" if s.tracks else ""]))
+    return clock(s.duration) if s.duration else ""
 
 
 class ReviewApp:
@@ -21,16 +28,18 @@ class ReviewApp:
         ("title", "Title", 270),
         ("artist", "Artist", 180),
         ("album", "Album", 180),
-        ("length", "Length", 100),
+        ("size", "Length or year", 120),
         ("notes", "Differences", 260),
     )
 
     def __init__(self, store: Store, ytm):
         self.store = store
         self.ytm = ytm
-        self.tracks: dict[str, Track] = {t.id: t for t in store.tracks(*NEEDS_REVIEW)}
-        self.current: Track | None = None
-        self.history: list[tuple[Track, int]] = []
+        waiting = [item for kind in KINDS for item in store.items(kind, *NEEDS_REVIEW)]
+        self.items: dict[str, Item] = {f"{item.kind}:{item.id}": item for item in waiting}
+        self.in_playlists = store.playlist_names()
+        self.current: Item | None = None
+        self.history: list[tuple[Item, int]] = []
         self.results: queue.Queue = queue.Queue()
 
         if sys.platform == "win32":
@@ -38,15 +47,15 @@ class ReviewApp:
 
             ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled displays
         self.root = tk.Tk()
-        self.root.title("Review songs")
+        self.root.title("Review matches")
         self.scale = self.root.winfo_fpixels("1i") / 96
         self.root.geometry(f"{self.px(1380)}x{self.px(760)}")
         self.root.minsize(self.px(900), self.px(500))
         self._build()
 
-        for t in self.tracks.values():
-            self._add_to_list(t, "end")
-        self._select_song(0)
+        for item in self.items.values():
+            self._add_to_list(item, "end")
+        self._select(0)
         self._poll()
 
     def px(self, n: int) -> int:
@@ -69,9 +78,11 @@ class ReviewApp:
         left = ttk.Frame(panes)
         panes.add(left, weight=1)
         self.left_label = ttk.Label(left)
-        self.left_label.pack(anchor="w", pady=(0, self.px(6)))
-        self.songs = self._tree(left, (("song", "Spotify song", 230), ("state", "Status", 80)))
-        self.songs.bind("<<TreeviewSelect>>", lambda e: self._show_song())
+        self.left_label.pack(anchor="w")
+        self.progress = ttk.Progressbar(left, maximum=len(self.items))
+        self.progress.pack(fill="x", pady=self.px(6))
+        self.list = self._tree(left, (("name", "From Spotify", 220), ("kind", "Type", 60), ("state", "Status", 80)))
+        self.list.bind("<<TreeviewSelect>>", lambda e: self._show_item())
 
         right = ttk.Frame(panes, padding=(self.px(12), 0, 0, 0))
         panes.add(right, weight=4)
@@ -87,7 +98,7 @@ class ReviewApp:
         ttk.Button(buttons, text="Play selected (Space)", command=self.play_choice).pack(side="left", padx=self.px(6))
         self.use_button = ttk.Button(buttons, text="Use selected (Enter)", command=self.use)
         self.use_button.pack(side="right")
-        ttk.Button(buttons, text="Skip song (Delete)", command=self.skip).pack(side="right", padx=self.px(6))
+        ttk.Button(buttons, text="Skip (Delete)", command=self.skip).pack(side="right", padx=self.px(6))
         ttk.Button(buttons, text="Undo (Ctrl+Z)", command=self.undo).pack(side="right")
 
         search = ttk.Frame(right)
@@ -107,7 +118,7 @@ class ReviewApp:
         self.choices.bind("<Double-1>", self._double_click)
         self.choices.bind("<space>", lambda e: self.play_choice())
         self.choices.bind("<Down>", self._first_down)
-        for tree in (self.choices, self.songs):
+        for tree in (self.choices, self.list):
             tree.bind("<Delete>", lambda e: self.skip())
             tree.bind("<Control-z>", lambda e: self.undo())
 
@@ -124,16 +135,22 @@ class ReviewApp:
         tree.pack(side="left", fill="both", expand=True)
         return tree
 
-    # --- song list ---
+    # --- list on the left ---
 
-    def _add_to_list(self, t: Track, position) -> None:
-        state = "Check" if t.status == "review" else "No match"
-        self.songs.insert("", position, iid=t.id, values=(t.label, state))
+    @staticmethod
+    def _key(item: Item) -> str:
+        return f"{item.kind}:{item.id}"
 
-    def _select_song(self, position: int) -> None:
-        ids = self.songs.get_children()
-        self.left_label["text"] = f"{len(ids)} left to decide"
-        if not ids:
+    def _add_to_list(self, item: Item, position) -> None:
+        state = "Check" if item.status == "review" else "No match"
+        self.list.insert("", position, iid=self._key(item), values=(item.label, item.kind.capitalize(), state))
+
+    def _select(self, position: int) -> None:
+        keys = self.list.get_children()
+        decided = len(self.items) - len(keys)
+        self.left_label["text"] = f"{decided} of {len(self.items)} decided, {len(keys)} left"
+        self.progress["value"] = decided
+        if not keys:
             self.current = None
             self.title["text"] = "All done"
             self.details["text"] = "Close this window, then run: python migrate.py run"
@@ -141,35 +158,48 @@ class ReviewApp:
             self.query.delete(0, "end")
             self.status["text"] = ""
             return
-        chosen = ids[min(position, len(ids) - 1)]
-        self.songs.selection_set(chosen)
-        self.songs.see(chosen)
+        chosen = keys[min(position, len(keys) - 1)]
+        self.list.selection_set(chosen)
+        self.list.see(chosen)
 
-    def _show_song(self) -> None:
-        selected = self.songs.selection()
+    def _show_item(self) -> None:
+        selected = self.list.selection()
         if not selected:
             return
-        t = self.current = self.tracks[selected[0]]
-        s = t.song
+        item = self.current = self.items[selected[0]]
+        s = item.song
+        playlists = self.in_playlists.get(item.id, []) if item.kind == "song" else []
         self.title["text"] = s.title or "(no title)"
-        self.details["text"] = "   ·   ".join(filter(None, [", ".join(s.artists), s.album, clock(s.duration)]))
+        self.details["text"] = "   ·   ".join(
+            filter(
+                None,
+                [
+                    item.kind.capitalize(),
+                    ", ".join(s.artists),
+                    s.album,
+                    size(s),
+                    f"in {', '.join(playlists)}" if playlists else "",
+                ],
+            )
+        )
         self.query.delete(0, "end")
         self.query.insert(0, " ".join([s.title, *s.artists[:1]]))
-        self._show_choices(t)
+        self._show_choices(item)
 
-    def _show_choices(self, t: Track) -> None:
+    def _show_choices(self, item: Item) -> None:
         self.choices.delete(*self.choices.get_children())
-        for c in t.candidates:
-            gap = c.duration - t.song.duration if c.duration and t.song.duration else 0
-            length = clock(c.duration) + (f"  ({gap:+d}s)" if gap else "")
+        for c in item.candidates:
+            gap = c.duration - item.song.duration if c.duration and item.song.duration else 0
+            length = size(c) + (f"  ({gap:+d}s)" if gap else "")
             values = (f"{c.score:.0f}", c.title, ", ".join(c.artists), c.album, length, "; ".join(c.problems))
-            self.choices.insert("", "end", iid=c.video_id, values=values)
-        self.status["text"] = f"{len(t.candidates)} alternatives" if t.candidates else "Nothing found. Try another search."
-        if t.candidates:
-            best = t.candidates[0]
+            self.choices.insert("", "end", iid=c.id, values=values)
+        count = len(item.candidates)
+        self.status["text"] = f"{count} alternatives" if count else "Nothing found. Try another search."
+        if item.candidates:
+            best = item.candidates[0]
             if best.score >= REVIEW_SCORE:  # otherwise choosing must be deliberate, not a stray Enter
-                self.choices.selection_set(best.video_id)
-            self.choices.focus(best.video_id)
+                self.choices.selection_set(best.id)
+            self.choices.focus(best.id)
             self.choices.focus_set()
 
     def _first_down(self, event) -> str | None:
@@ -185,14 +215,14 @@ class ReviewApp:
         selected = self.choices.selection()
         if not self.current or not selected:
             return None
-        return next(c for c in self.current.candidates if c.video_id == selected[0])
+        return next(c for c in self.current.candidates if c.id == selected[0])
 
     def _double_click(self, event) -> None:
         if self.choices.identify_row(event.y):  # not the header or the empty area
             self.play_choice()
 
     def play_source(self) -> None:
-        if self.current:
+        if self.current and self.current.url:  # files from your own computer have no page
             webbrowser.open(self.current.url)
 
     def play_choice(self) -> None:
@@ -201,27 +231,27 @@ class ReviewApp:
 
     def use(self) -> None:
         if c := self._choice():
-            self._decide("matched", c.video_id, "chosen by you")
+            self._decide("matched", c.id, "chosen by you")
 
     def skip(self) -> None:
         if self.current:
             self._decide("skipped", None, "skipped by you")
 
-    def _decide(self, status: str, video_id: str | None, note: str) -> None:
-        t = self.current
-        self.store.update(t.id, status, video_id, note, t.candidates)
-        position = self.songs.index(t.id)
-        self.history.append((t, position))
-        self.songs.delete(t.id)
-        self._select_song(position)
+    def _decide(self, status: str, target_id: str | None, note: str) -> None:
+        item = self.current
+        self.store.update(item, status, target_id, note, item.candidates)
+        position = self.list.index(self._key(item))
+        self.history.append((item, position))
+        self.list.delete(self._key(item))
+        self._select(position)
 
     def undo(self) -> None:
         if not self.history:
             return
-        t, position = self.history.pop()
-        self.store.update(t.id, t.status, t.video_id, t.note, t.candidates)
-        self._add_to_list(t, position)
-        self._select_song(position)
+        item, position = self.history.pop()
+        self.store.update(item, item.status, item.target_id, item.note, item.candidates)
+        self._add_to_list(item, position)
+        self._select(position)
 
     # --- search, off the window's thread ---
 
@@ -233,21 +263,24 @@ class ReviewApp:
         self.status["text"] = "Searching..."
         threading.Thread(target=self._search, args=(self.current, query), daemon=True).start()
 
-    def _search(self, t: Track, query: str) -> None:
+    def _search(self, item: Item, query: str) -> None:
         try:
-            self.results.put((t, self.ytm.search(query, "songs") + self.ytm.search(query, "videos"), None))
+            found = self.ytm.search(query, item.kind)
+            if item.kind == "song":
+                found += self.ytm.search(query, "video")
+            self.results.put((item, found, None))
         except Exception as e:
-            self.results.put((t, [], e))
+            self.results.put((item, [], e))
 
     def _poll(self) -> None:
         while not self.results.empty():
-            t, found, error = self.results.get()
+            item, found, error = self.results.get()
             self.search_button["state"] = "normal"
             if found:
-                t.candidates = rank(t.song, found, MAX_ALTERNATIVES)
-            if t is self.current:
+                item.candidates = rank(item.song, found, MAX_ALTERNATIVES)
+            if item is self.current:
                 if found:
-                    self._show_choices(t)
+                    self._show_choices(item)
                 else:
                     self.status["text"] = f"Search failed: {error}" if error else "Nothing found."
         self.root.after(100, self._poll)

@@ -1,63 +1,151 @@
-"""Progress database. Every song is saved as soon as it is processed, so a run can stop anywhere."""
+"""Progress database. Everything is saved as soon as it is processed, so a run can stop anywhere."""
 import json
 import sqlite3
+from collections import Counter, defaultdict
 from pathlib import Path
 
-from matcher import Candidate, Song
+from matcher import Candidate, Song, youtube_url
+
+KINDS = ("song", "album", "artist")
 
 # pending   not searched yet
-# matched   has a chosen YouTube Music song, not liked yet
+# matched   has a chosen YouTube Music counterpart
 # review    possible match, needs a person
 # unmatched nothing close enough
-# liked     liked by this tool
-# exists    already in YouTube Music likes, or a repeat of another Spotify like
+# added     liked, saved or subscribed by this tool
+# exists    was already in YouTube Music, or repeats another Spotify entry
 # skipped   a person chose to leave it out
-STATUSES = ("pending", "matched", "review", "unmatched", "liked", "exists", "skipped")
+STATUSES = ("pending", "matched", "review", "unmatched", "added", "exists", "skipped")
 NEEDS_REVIEW = ("review", "unmatched")
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS tracks (
-    spotify_id TEXT PRIMARY KEY,
-    position   INTEGER NOT NULL,          -- higher = liked more recently
+CREATE TABLE IF NOT EXISTS items (
+    kind       TEXT NOT NULL,              -- song, album, artist
+    spotify_id TEXT NOT NULL,
+    position   INTEGER,                    -- higher = saved more recently; NULL = only in playlists
     title      TEXT NOT NULL,
-    artists    TEXT NOT NULL,             -- JSON list
+    artists    TEXT NOT NULL,              -- JSON list
     album      TEXT NOT NULL,
-    duration   INTEGER NOT NULL,          -- seconds
-    explicit   INTEGER NOT NULL,
+    duration   INTEGER NOT NULL,           -- seconds
+    explicit   INTEGER,
     isrc       TEXT NOT NULL,
+    year       INTEGER NOT NULL,
+    tracks     INTEGER NOT NULL,
     status     TEXT NOT NULL DEFAULT 'pending',
-    video_id   TEXT,
+    target_id  TEXT,                       -- YouTube Music id
     note       TEXT NOT NULL DEFAULT '',
-    candidates TEXT NOT NULL DEFAULT '[]' -- JSON list, best first
+    candidates TEXT NOT NULL DEFAULT '[]', -- JSON list, best first
+    PRIMARY KEY (kind, spotify_id)
 );
-CREATE INDEX IF NOT EXISTS tracks_status ON tracks (status, position);
+CREATE INDEX IF NOT EXISTS items_status ON items (kind, status);
+CREATE TABLE IF NOT EXISTS playlists (
+    spotify_id  TEXT PRIMARY KEY,
+    position    INTEGER NOT NULL,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL,
+    snapshot    TEXT NOT NULL,              -- changes whenever the playlist changes on Spotify
+    target_id   TEXT,
+    blocked     INTEGER NOT NULL DEFAULT 0, -- Spotify does not let apps read it
+    left_out    INTEGER NOT NULL DEFAULT 0, -- podcast episodes and removed songs
+    note        TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS playlist_songs (
+    playlist_id TEXT NOT NULL,
+    spotify_id  TEXT NOT NULL,
+    position    INTEGER NOT NULL,
+    added       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (playlist_id, spotify_id)
+);
+CREATE INDEX IF NOT EXISTS playlist_songs_song ON playlist_songs (spotify_id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
+# Place of a song when taking the playlists one after another.
+_PLAYLIST_ORDER = """(
+    SELECT MIN(p.position * 100000 + ps.position) FROM playlist_songs ps
+    JOIN playlists p ON p.spotify_id = ps.playlist_id
+    WHERE ps.spotify_id = items.spotify_id AND items.kind = 'song'
+)"""
 
-class Track:
+_SCOPES = {
+    "all": "",
+    "library": "AND position IS NOT NULL",
+    "playlists": "AND spotify_id IN (SELECT spotify_id FROM playlist_songs)",
+    "only_playlists": "AND position IS NULL",
+}
+
+
+class Item:
     def __init__(self, row: sqlite3.Row):
+        self.kind: str = row["kind"]
         self.id: str = row["spotify_id"]
+        self.in_library: bool = row["position"] is not None
         self.status: str = row["status"]
-        self.video_id: str | None = row["video_id"]
+        self.target_id: str | None = row["target_id"]
         self.note: str = row["note"]
         self.isrc: str = row["isrc"]
         self.song = Song(
-            row["title"], json.loads(row["artists"]), row["album"], row["duration"], bool(row["explicit"])
+            row["title"],
+            json.loads(row["artists"]),
+            row["album"],
+            row["duration"],
+            None if row["explicit"] is None else bool(row["explicit"]),
+            row["year"],
+            row["tracks"],
         )
         self.candidates = [Candidate(**c) for c in json.loads(row["candidates"])]
 
     @property
     def url(self) -> str:
-        return f"https://open.spotify.com/track/{self.id}"
+        if self.id.startswith("spotify:local:"):
+            return ""
+        return f"https://open.spotify.com/{'track' if self.kind == 'song' else self.kind}/{self.id}"
+
+    @property
+    def target_url(self) -> str:
+        return youtube_url(self.kind, self.target_id) if self.target_id else ""
 
     @property
     def label(self) -> str:
-        return f"{self.song.title} - {', '.join(self.song.artists)}"
+        return " - ".join(filter(None, [self.song.title, ", ".join(self.song.artists)]))
 
     @property
     def chosen(self) -> Candidate | None:
-        return next((c for c in self.candidates if c.video_id == self.video_id), None)
+        return next((c for c in self.candidates if c.id == self.target_id), None)
+
+
+class Playlist:
+    def __init__(self, row: sqlite3.Row, songs: list[tuple[str, str | None, str, int]]):
+        self.id: str = row["spotify_id"]
+        self.name: str = row["name"]
+        self.description: str = row["description"]
+        self.target_id: str | None = row["target_id"]
+        self.blocked = bool(row["blocked"])
+        self.left_out: int = row["left_out"]
+        self.note: str = row["note"]
+        self.total = len(songs)
+        self.added = sum(added for *_, added in songs)
+        self.pending = sum(status == "pending" for _, _, status, _ in songs)
+        self.undecided = sum(status in NEEDS_REVIEW for _, _, status, _ in songs)
+        # (Spotify id, video id) still to add, in order
+        self.todo = [
+            (spotify_id, target)
+            for spotify_id, target, status, added in songs
+            if target and not added and status in ("matched", "added", "exists")
+        ]
+
+    @property
+    def ready(self) -> bool:
+        """Wait until every song was searched: songs added later would land at the end."""
+        return not self.blocked and not self.pending and bool(self.todo)
+
+    @property
+    def url(self) -> str:
+        return f"https://open.spotify.com/playlist/{self.id}"
+
+    @property
+    def target_url(self) -> str:
+        return f"https://music.youtube.com/playlist?list={self.target_id}" if self.target_id else ""
 
 
 class Store:
@@ -71,78 +159,179 @@ class Store:
     def close(self) -> None:
         self.db.close()
 
-    # --- Spotify library ---
+    # --- what is on Spotify ---
 
-    def known_ids(self) -> set[str]:
-        return {row[0] for row in self.db.execute("SELECT spotify_id FROM tracks")}
+    def library_ids(self, kind: str) -> set[str]:
+        rows = self.db.execute("SELECT spotify_id FROM items WHERE kind = ? AND position IS NOT NULL", (kind,))
+        return {row[0] for row in rows}
 
-    def spotify_total(self) -> int | None:
-        row = self.db.execute("SELECT value FROM meta WHERE key = 'spotify_total'").fetchone()
+    def spotify_total(self, kind: str) -> int | None:
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (f"{kind}_total",)).fetchone()
         return int(row[0]) if row else None
 
-    def save_library(self, newest_first: list[dict], total: int, complete: bool) -> None:
-        """Add songs, keeping progress on known ones.
+    def _insert(self, kind: str, entry: dict, position: int | None) -> None:
+        defaults = {"artists": [], "album": "", "duration": 0, "explicit": None, "isrc": "", "year": 0, "tracks": 0}
+        row = {**defaults, **entry, "kind": kind, "position": position}
+        row["artists"] = json.dumps(row["artists"], ensure_ascii=False)
+        self.db.execute(
+            """INSERT INTO items (kind, spotify_id, position, title, artists, album, duration, explicit, isrc, year, tracks)
+               VALUES (:kind, :id, :position, :title, :artists, :album, :duration, :explicit, :isrc, :year, :tracks)
+               ON CONFLICT (kind, spotify_id) DO UPDATE SET position = COALESCE(excluded.position, position)""",
+            row,
+        )
 
-        With complete=True the list is the whole library, so songs since removed from
+    def save_library(self, kind: str, newest_first: list[dict], total: int, complete: bool) -> None:
+        """Add entries, keeping progress on known ones.
+
+        With complete=True the list is everything saved, so entries since removed from
         Spotify are dropped unless they were already dealt with.
         """
         with self.db:
             base = 0
             if not complete:
-                base = self.db.execute("SELECT COALESCE(MAX(position), 0) FROM tracks").fetchone()[0]
-            for i, t in enumerate(newest_first):
-                self.db.execute(
-                    """INSERT INTO tracks (spotify_id, position, title, artists, album, duration, explicit, isrc)
-                       VALUES (:id, :position, :title, :artists, :album, :duration, :explicit, :isrc)
-                       ON CONFLICT (spotify_id) DO UPDATE SET position = excluded.position""",
-                    {
-                        **t,
-                        "artists": json.dumps(t["artists"], ensure_ascii=False),
-                        "position": base + len(newest_first) - i,
-                    },
-                )
+                row = self.db.execute("SELECT COALESCE(MAX(position), 0) FROM items WHERE kind = ?", (kind,))
+                base = row.fetchone()[0]
+            for i, entry in enumerate(newest_first):
+                self._insert(kind, entry, base + len(newest_first) - i)
             if complete:
-                keep = {t["id"] for t in newest_first}
-                gone = [
-                    (row[0],)
-                    for row in self.db.execute("SELECT spotify_id FROM tracks WHERE status NOT IN ('liked', 'exists')")
-                    if row[0] not in keep
-                ]
-                self.db.executemany("DELETE FROM tracks WHERE spotify_id = ?", gone)
-            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('spotify_total', ?)", (str(total),))
+                gone = self.library_ids(kind) - {entry["id"] for entry in newest_first}
+                self.db.executemany(
+                    """UPDATE items SET position = NULL
+                       WHERE kind = ? AND spotify_id = ? AND status NOT IN ('added', 'exists')""",
+                    [(kind, spotify_id) for spotify_id in gone],
+                )
+                self._drop_unused()
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"{kind}_total", str(total)))
+
+    def _drop_unused(self) -> None:
+        self.db.execute(
+            """DELETE FROM items WHERE position IS NULL AND NOT (
+                   kind = 'song' AND spotify_id IN (SELECT spotify_id FROM playlist_songs))"""
+        )
+
+    def snapshots(self) -> dict[str, str]:
+        return {row[0]: row[1] for row in self.db.execute("SELECT spotify_id, snapshot FROM playlists")}
+
+    def save_playlist(self, info: dict, songs: list[dict], left_out: int = 0, blocked: bool = False) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT INTO playlists (spotify_id, position, name, description, snapshot, blocked, left_out)
+                   VALUES (:id, :position, :name, :description, :snapshot, :blocked, :left_out)
+                   ON CONFLICT (spotify_id) DO UPDATE SET position = excluded.position, name = excluded.name,
+                       description = excluded.description, snapshot = excluded.snapshot,
+                       blocked = excluded.blocked, left_out = excluded.left_out""",
+                {**info, "blocked": int(blocked), "left_out": left_out},
+            )
+            rows = self.db.execute(
+                "SELECT spotify_id FROM playlist_songs WHERE playlist_id = ? AND added", (info["id"],)
+            )
+            added = {row[0] for row in rows}
+            self.db.execute("DELETE FROM playlist_songs WHERE playlist_id = ?", (info["id"],))
+            for i, song in enumerate(songs):
+                self._insert("song", song, None)
+                self.db.execute(
+                    "INSERT OR IGNORE INTO playlist_songs VALUES (?, ?, ?, ?)",
+                    (info["id"], song["id"], i, int(song["id"] in added)),
+                )
+            self._drop_unused()
+
+    def keep_playlists(self, ids: set[str]) -> None:
+        """Forget playlists deleted on Spotify, unless they were already copied."""
+        gone = [(i,) for i in self.snapshots() if i not in ids]
+        with self.db:
+            self.db.executemany("DELETE FROM playlists WHERE spotify_id = ? AND target_id IS NULL", gone)
+            self.db.execute("DELETE FROM playlist_songs WHERE playlist_id NOT IN (SELECT spotify_id FROM playlists)")
+            self._drop_unused()
 
     # --- progress ---
 
-    def tracks(self, *statuses: str, limit: int | None = None) -> list[Track]:
-        """Oldest like first, so the newest ends up on top in YouTube Music too."""
+    def items(self, kind: str, *statuses: str, scope: str = "all", limit: int | None = None) -> list[Item]:
+        """Oldest first, so the newest ends up on top in YouTube Music too.
+
+        scope: "library" = saved on Spotify itself, "playlists" = songs in playlists, "all" = both.
+        """
         statuses = statuses or STATUSES
-        marks = ",".join("?" * len(statuses))
+        order = "playlist_order" if scope == "playlists" else "position IS NULL, position, playlist_order"
         rows = self.db.execute(
-            f"SELECT * FROM tracks WHERE status IN ({marks}) ORDER BY position LIMIT ?",
-            (*statuses, -1 if limit is None else limit),
+            f"""SELECT *, {_PLAYLIST_ORDER} AS playlist_order FROM items
+                WHERE kind = ? AND status IN ({','.join('?' * len(statuses))}) {_SCOPES[scope]}
+                ORDER BY {order} LIMIT ?""",
+            (kind, *statuses, -1 if limit is None else limit),
         )
-        return [Track(row) for row in rows]
+        return [Item(row) for row in rows]
 
     def update(
         self,
-        spotify_id: str,
+        item: Item,
         status: str,
-        video_id: str | None = None,
+        target_id: str | None = None,
         note: str = "",
         candidates: list[Candidate] | None = None,
     ) -> None:
         assert status in STATUSES, status
+        key = (item.kind, item.id)
         with self.db:
             self.db.execute(
-                "UPDATE tracks SET status = ?, video_id = ?, note = ? WHERE spotify_id = ?",
-                (status, video_id, note, spotify_id),
+                "UPDATE items SET status = ?, target_id = ?, note = ? WHERE kind = ? AND spotify_id = ?",
+                (status, target_id, note, *key),
             )
             if candidates is not None:
                 self.db.execute(
-                    "UPDATE tracks SET candidates = ? WHERE spotify_id = ?",
-                    (json.dumps([c.to_dict() for c in candidates], ensure_ascii=False), spotify_id),
+                    "UPDATE items SET candidates = ? WHERE kind = ? AND spotify_id = ?",
+                    (json.dumps([c.to_dict() for c in candidates], ensure_ascii=False), *key),
                 )
 
-    def counts(self) -> dict[str, int]:
-        found = dict(self.db.execute("SELECT status, COUNT(*) FROM tracks GROUP BY status").fetchall())
+    def counts(self, kind: str, scope: str = "all") -> dict[str, int]:
+        rows = self.db.execute(
+            f"SELECT status, COUNT(*) FROM items WHERE kind = ? {_SCOPES[scope]} GROUP BY status", (kind,)
+        )
+        found = {row[0]: row[1] for row in rows}
         return {status: found.get(status, 0) for status in STATUSES}
+
+    def channels(self) -> dict[str, str]:
+        """YouTube channel of each Spotify artist, learned from matched songs.
+
+        Only songs with a single artist on both sides count, so there is no doubt who is who.
+        """
+        votes: dict[str, Counter] = defaultdict(Counter)
+        for item in self.items("song", "matched", "added", "exists"):
+            pick = item.chosen
+            if pick and pick.is_song and len(item.song.artists) == 1 and len(pick.artist_ids) == 1 and pick.artist_ids[0]:
+                votes[item.song.artists[0]][pick.artist_ids[0]] += 1
+        return {artist: counter.most_common(1)[0][0] for artist, counter in votes.items()}
+
+    # --- playlists ---
+
+    def playlists(self) -> list[Playlist]:
+        songs = defaultdict(list)
+        for row in self.db.execute(
+            """SELECT ps.playlist_id, ps.spotify_id, i.target_id, i.status, ps.added FROM playlist_songs ps
+               JOIN items i ON i.kind = 'song' AND i.spotify_id = ps.spotify_id ORDER BY ps.position"""
+        ):
+            songs[row[0]].append(tuple(row)[1:])
+        rows = self.db.execute("SELECT * FROM playlists ORDER BY position").fetchall()
+        return [Playlist(row, songs[row["spotify_id"]]) for row in rows]
+
+    def playlist_names(self) -> dict[str, list[str]]:
+        """Playlists each song is in."""
+        names = defaultdict(list)
+        for song, name in self.db.execute(
+            """SELECT ps.spotify_id, p.name FROM playlist_songs ps
+               JOIN playlists p ON p.spotify_id = ps.playlist_id ORDER BY p.position"""
+        ):
+            names[song].append(name)
+        return names
+
+    def set_playlist(self, playlist: Playlist, target_id: str | None, note: str = "") -> None:
+        playlist.target_id, playlist.note = target_id, note
+        with self.db:
+            self.db.execute(
+                "UPDATE playlists SET target_id = ?, note = ? WHERE spotify_id = ?", (target_id, note, playlist.id)
+            )
+
+    def mark_in_playlist(self, playlist: Playlist, song_ids: list[str]) -> None:
+        with self.db:
+            self.db.executemany(
+                "UPDATE playlist_songs SET added = 1 WHERE playlist_id = ? AND spotify_id = ?",
+                [(playlist.id, song_id) for song_id in song_ids],
+            )

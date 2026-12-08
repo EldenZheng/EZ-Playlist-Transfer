@@ -15,12 +15,14 @@ DB = DATA / "progress.db"
 REPORT_CSV = DATA / "report.csv"
 UNMATCHED_CSV = DATA / "unmatched.csv"
 ALTERNATIVES_CSV = DATA / "alternatives.csv"
+PLAYLISTS_CSV = DATA / "playlists.csv"
 
 # Must match the redirect URI registered in the Spotify dashboard exactly.
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
-SPOTIFY_SCOPE = "user-library-read"
+# Read-only: liked songs and albums, playlists, followed artists.
+SPOTIFY_SCOPE = "user-library-read playlist-read-private playlist-read-collaborative user-follow-read"
 
 MAX_ALTERNATIVES = 30
 
 SEARCH_DELAY = 0.3  # seconds between YouTube Music searches
-LIKE_DELAY = 1.0  # seconds between likes
+WRITE_DELAY = 1.0  # seconds between likes, saves and other changes
